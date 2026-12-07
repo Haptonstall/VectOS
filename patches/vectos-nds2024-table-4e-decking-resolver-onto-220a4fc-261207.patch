@@ -1,0 +1,323 @@
+diff --git a/core/solver/src/main/java/com/lz/solver/material/Nds2024Decking.kt b/core/solver/src/main/java/com/lz/solver/material/Nds2024Decking.kt
+new file mode 100644
+index 0000000..92fdcc9
+--- /dev/null
++++ b/core/solver/src/main/java/com/lz/solver/material/Nds2024Decking.kt
+@@ -0,0 +1,159 @@
++package com.lz.solver.material
++
++/**
++ * NDS 2024 Supplement, Table 4E (visually graded decking): row selection and the Table 4E adjustment factors, on
++ * top of the data in [Nds2024Table4E]. Solver-side only: it is not yet reachable from the material model (that needs
++ * the catalog id on the wood material, a separate patch). Anything the printed pages do not settle throws
++ * [CodeDataBlockedException]; nothing is filled from another edition or guessed.
++ *
++ * What the Table 4E pages print, and how it is used here:
++ *  - Table 4E gives Fb (single member and repetitive member), Fc-perp, E and Emin only. Ft, Fv and Fc parallel are not
++ *    printed for decking and are not offered. NDS 4.2.5.2: decking bending values apply only when the load is on the
++ *    wide face, so any other load direction is blocked.
++ *  - Fb: the single member column, or (Fb)(Cr), which already includes Cr = 1.15 (page and NDS 4.3.9). No Cr and no flat
++ *    use factor is applied on top of either. Whether the member is a repetitive member is the caller's input.
++ *  - Printed dashes are null: single member Fb (Balsam Fir, Eastern Hemlock-Tamarack, Eastern Spruce, Eastern White
++ *    Pine, Northern Pine, Northern White Cedar) blocks a non-repetitive request; Fc-perp stays null in the result and
++ *    must not be replaced with a number (bearing checks must be blocked or skipped).
++ *  - Size factor CF: Fb only, all species except Redwood: 2" thick 1.10, 3" thick 1.04 (the printed values are for 4"
++ *    thick, so 4" is 1.0). Other thicknesses (for example the 2-1/2" thick Southern Pine surfaced-green block) have no
++ *    printed CF and block.
++ *  - Wet service CM: Fb 0.85 (1.0 when (Fb)(CF) <= 1,150 psi), Fc-perp 0.67, E and Emin 0.9. Southern Pine is printed
++ *    twice: surfaced dry (dry service only) and surfaced green (any service condition). In wet service the page says to
++ *    use the surfaced green values for surfaced dry Southern Pine, with no further adjustment; the green block starts
++ *    at 2-1/2" thick, so 2" thick Southern Pine decking in wet service blocks.
++ *  - The size cell of the selected block (thickness range and width range as printed) is enforced: a member outside it
++ *    is blocked.
++ *
++ * Assumptions (flagged, please confirm):
++ *  - CF is applied to whichever Fb is used (single or repetitive); the page says "bending design values, Fb".
++ *  - The CM threshold "(Fb)(CF) <= 1,150 psi" is tested on the Fb actually used (single or repetitive, after CF); the page
++ *    does not say which column "Fb" means, and the single member column is a dash for several species.
++ *  - Thickness and width are nominal inches as printed in the size cell.
++ *  - The combined-species lowest-value rule (footnote 2) is not encoded here.
++ */
++internal object Nds2024Decking {
++
++    enum class Surfacing { SURFACED_DRY, SURFACED_GREEN }
++
++    data class Selection(
++        /** Species as printed in Table 4E (upper case in the data; matched ignoring case and spaces). */
++        val species: String,
++        /** Grade as printed, for example "Select", "Selected", "Select Dex", "Commercial" or "Dense Select". */
++        val grade: String,
++        /** Needed only when species and grade alone leave more than one block; otherwise optional. */
++        val agency: String? = null,
++        /** Required for Southern Pine only (the table prints a surfaced dry and a surfaced green block). */
++        val surfacing: Surfacing? = null
++    )
++
++    data class Member(
++        val nominalThicknessIn: Double,
++        val nominalWidthIn: Double,
++        /** Table 4E values apply to flatwise (wide face) loading only (NDS 4.2.5.2). */
++        val loadOnWideFace: Boolean = true,
++        /** Repetitive member use per the Table 4E adjustment page and NDS 4.3.9: the user's input. */
++        val repetitive: Boolean
++    )
++
++    data class WetServiceFactors(val fb: Double, val fcPerp: Double, val e: Double, val eMin: Double)
++
++    /** Reference values in psi as printed (Fb is the single or the (Fb)(Cr) column per the member), plus the factors. */
++    data class Resolved(
++        val row: Nds2024Table4E.Row,
++        val fb: Double,
++        /** Null where the table prints a dash. */
++        val fcPerp: Double?,
++        val e: Double,
++        val eMin: Double,
++        val specificGravity: Double,
++        /** Size factor to apply to Fb (1.0 where none applies). */
++        val sizeFactorFb: Double,
++        /** Wet service factors to apply, all 1.0 in dry service and for Southern Pine in wet service. */
++        val wetService: WetServiceFactors,
++        /** True when surfaced dry Southern Pine was replaced by the surfaced green block for wet service. */
++        val usedSurfacedGreenForWetService: Boolean
++    )
++
++    private fun norm(s: String) = s.filter { !it.isWhitespace() }.lowercase()
++
++    private fun isSouthernPine(r: Nds2024Table4E.Row) = norm(r.species) == "southernpine"
++
++    private fun surfacingOf(r: Nds2024Table4E.Row): Surfacing? = r.surfacing?.lowercase()?.let {
++        if (it.contains("surfaced dry")) Surfacing.SURFACED_DRY else if (it.contains("surfaced green")) Surfacing.SURFACED_GREEN else null
++    }
++
++    private val numberRegex = Regex("""(\d+(?:-\d+/\d+)?)"""")
++
++    private fun inches(s: String): Double {
++        val m = Regex("""^(\d+)(?:-(\d+)/(\d+))?$""").matchEntire(s) ?: blocked("Unreadable printed dimension \"$s\".")
++        return m.groupValues[1].toDouble() + if (m.groupValues[2].isNotEmpty()) m.groupValues[2].toDouble() / m.groupValues[3].toDouble() else 0.0
++    }
++
++    /** Checks the nominal thickness and width against the block's printed size cell, for example `2"-4" thick / 4"-12"wide`. */
++    private fun checkSize(r: Nds2024Table4E.Row, m: Member) {
++        val parts = r.sizeClassification.split(" / ")
++        if (parts.size != 2) blocked("Unreadable printed size cell \"${r.sizeClassification}\".")
++        val thick = numberRegex.findAll(parts[0]).map { inches(it.groupValues[1]) }.toList()
++        val wide = numberRegex.findAll(parts[1]).map { inches(it.groupValues[1]) }.toList()
++        if (thick.isEmpty() || thick.size > 2 || wide.isEmpty() || wide.size > 2) blocked("Unreadable printed size cell \"${r.sizeClassification}\".")
++        val tOk = m.nominalThicknessIn >= thick.first() && m.nominalThicknessIn <= (thick.getOrNull(1) ?: thick.first())
++        val orWider = parts[1].contains("wider")
++        val wOk = m.nominalWidthIn >= wide.first() && (orWider || m.nominalWidthIn <= (wide.getOrNull(1) ?: wide.first()))
++        if (!tOk || !wOk) {
++            blocked("Table 4E prints ${r.species} ${r.grade} for ${r.sizeClassification}, not for ${m.nominalThicknessIn}\" thick x ${m.nominalWidthIn}\" wide.")
++        }
++    }
++
++    private fun candidates(sel: Selection, surfacing: Surfacing?): List<Nds2024Table4E.Row> {
++        val named = Nds2024Table4E.rows.filter { norm(it.species) == norm(sel.species) }
++        if (named.isEmpty()) blocked("Table 4E prints no species \"${sel.species}\".")
++        val graded = named.filter { norm(it.grade) == norm(sel.grade) }
++        if (graded.isEmpty()) blocked("Table 4E prints no grade \"${sel.grade}\" for ${sel.species}; printed: ${named.map { it.grade }.distinct()}.")
++        val byAgency = if (sel.agency == null) graded else graded.filter { sel.agency in it.gradingRulesAgencies }
++        if (byAgency.isEmpty()) blocked("Table 4E prints ${sel.species} ${sel.grade} for ${graded.flatMap { it.gradingRulesAgencies }.distinct()}, not for ${sel.agency}.")
++        return if (surfacing == null) byAgency else byAgency.filter { surfacingOf(it) == surfacing }
++    }
++
++    fun resolve(sel: Selection, member: Member, wetService: Boolean): Resolved {
++        if (!member.loadOnWideFace) blocked("Table 4E bending values apply only when the load is on the wide face (NDS 4.2.5.2).")
++        val southernPine = norm(sel.species) == "southernpine"
++        var surfacing: Surfacing? = null
++        var usedGreen = false
++        if (southernPine) {
++            surfacing = sel.surfacing ?: blocked("Southern Pine decking is printed as surfaced dry and surfaced green; say which.")
++            if (wetService && surfacing == Surfacing.SURFACED_DRY) {
++                surfacing = Surfacing.SURFACED_GREEN
++                usedGreen = true
++            }
++        } else if (sel.surfacing != null) {
++            blocked("Table 4E prints a surfacing note for Southern Pine only.")
++        }
++        val hits = candidates(sel, surfacing)
++        if (hits.isEmpty()) blocked("Table 4E prints no matching block for ${sel.species} ${sel.grade}.")
++        if (hits.size > 1) blocked("Table 4E prints ${sel.species} ${sel.grade} in more than one block ${hits.flatMap { it.gradingRulesAgencies }.distinct()}; give the grading agency.")
++        val r = hits[0]
++        checkSize(r, member)
++
++        val fbRef = if (member.repetitive) r.fbRepetitive
++        else r.fbSingle ?: blocked("Table 4E prints no single member Fb (a dash) for ${r.species} ${r.grade}; only the repetitive member value is available.")
++
++        val cf = if (norm(r.species) == "redwood") 1.0 else when (member.nominalThicknessIn) {
++            2.0 -> 1.10
++            3.0 -> 1.04
++            4.0 -> 1.0
++            else -> blocked("Table 4E prints the size factor for 2\" and 3\" thick decking (4\" is the base); not for ${member.nominalThicknessIn}\" thick.")
++        }
++        val cm = when {
++            !wetService -> WetServiceFactors(1.0, 1.0, 1.0, 1.0)
++            southernPine -> WetServiceFactors(1.0, 1.0, 1.0, 1.0)
++            else -> WetServiceFactors(fb = if (fbRef * cf <= 1150.0) 1.0 else 0.85, fcPerp = 0.67, e = 0.9, eMin = 0.9)
++        }
++        return Resolved(
++            row = r, fb = fbRef.toDouble(), fcPerp = r.fcPerp?.toDouble(), e = r.e.toDouble(), eMin = r.eMin.toDouble(),
++            specificGravity = r.specificGravity, sizeFactorFb = cf, wetService = cm, usedSurfacedGreenForWetService = usedGreen
++        )
++    }
++
++    private fun blocked(reason: String): Nothing = throw CodeDataBlockedException(reason)
++}
+diff --git a/core/solver/src/test/java/com/lz/solver/material/Nds2024DeckingTest.kt b/core/solver/src/test/java/com/lz/solver/material/Nds2024DeckingTest.kt
+new file mode 100644
+index 0000000..f44e386
+--- /dev/null
++++ b/core/solver/src/test/java/com/lz/solver/material/Nds2024DeckingTest.kt
+@@ -0,0 +1,152 @@
++package com.lz.solver.material
++
++import com.lz.solver.material.Nds2024Decking.Member
++import com.lz.solver.material.Nds2024Decking.Selection
++import com.lz.solver.material.Nds2024Decking.Surfacing
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Test
++
++/**
++ * NDS 2024 Table 4E (decking) selection and adjustment factors. Expected values are read from the printed 2024
++ * Supplement pages (Table 4E rows and Adjustment Factors page) and NDS 4.2.5.2 / 4.3.6.4, not from the code under test.
++ */
++class Nds2024DeckingTest {
++
++    private fun blocks(block: () -> Unit): String {
++        try { block() } catch (e: CodeDataBlockedException) { return e.message ?: "" }
++        fail("expected CodeDataBlockedException"); return ""
++    }
++
++    private fun m(t: Double, w: Double, rep: Boolean, wide: Boolean = true) = Member(t, w, wide, rep)
++    private fun vals(r: Nds2024Decking.Resolved) = listOf(r.fb, r.e, r.eMin, r.specificGravity)
++
++    @Test
++    fun `single and repetitive Fb columns, with Cr already included`() {
++        // Coast Sitka Spruce (NLGA) Select 2"-4" thick: Fb 1,250, (Fb)(Cr) 1,450, Fc-perp 455, E 1,700,000, Emin 620,000, G 0.43
++        val s = Selection("Coast Sitka Spruce", "Select")
++        val single = Nds2024Decking.resolve(s, m(4.0, 6.0, rep = false), wetService = false)
++        val rep = Nds2024Decking.resolve(s, m(4.0, 6.0, rep = true), wetService = false)
++        assertEquals(listOf(1250.0, 1_700_000.0, 620_000.0, 0.43), vals(single))
++        assertEquals(listOf(1450.0, 1_700_000.0, 620_000.0, 0.43), vals(rep))
++        assertEquals(455.0, single.fcPerp!!, 0.0)
++        // Douglas Fir-Larch: PLIB prints "Select Dex" (6"-8" wide), WWPA prints "Selected" (4"-12" wide), same values
++        assertEquals(listOf(2000.0, 1_800_000.0, 660_000.0, 0.50),
++            vals(Nds2024Decking.resolve(Selection("Douglas Fir-Larch, Douglas Fir, Western Larch", "Select Dex"), m(4.0, 6.0, true), false)))
++        assertEquals(625.0, Nds2024Decking.resolve(Selection("Douglas Fir-Larch, Douglas Fir, Western Larch", "Selected", "WWPA"), m(4.0, 10.0, true), false).fcPerp!!, 0.0)
++        // Spruce-Pine-Fir (South), one block for NELMA and WWPA: Commercial 950 / 1,100 / 335 / 1,200,000 / 440,000
++        val spfs = Selection("Spruce-Pine-Fir (South)", "Commercial")
++        assertEquals(listOf(950.0, 1_200_000.0, 440_000.0, 0.36), vals(Nds2024Decking.resolve(spfs, m(4.0, 8.0, false), false)))
++        assertEquals(1100.0, Nds2024Decking.resolve(spfs, m(4.0, 8.0, true), false).fb, 0.0)
++        assertEquals(335.0, Nds2024Decking.resolve(Selection("Spruce-Pine-Fir (South)", "Commercial", "NELMA"), m(4.0, 8.0, true), false).fcPerp!!, 0.0)
++    }
++
++    @Test
++    fun `printed dashes are never filled`() {
++        // Balsam Fir Select: single Fb and Fc-perp are dashes; (Fb)(Cr) 1,650; E 1,500,000; Emin 550,000
++        val s = Selection("Balsam Fir", "Select")
++        assertTrue(blocks { Nds2024Decking.resolve(s, m(4.0, 6.0, rep = false), false) }.contains("single member"))
++        val r = Nds2024Decking.resolve(s, m(4.0, 6.0, rep = true), false)
++        assertEquals(1650.0, r.fb, 0.0)
++        assertNull(r.fcPerp)
++        // Redwood Select: single 1,450, (Fb)(Cr) 1,700, Fc-perp dash
++        val rw = Nds2024Decking.resolve(Selection("Redwood", "Select"), m(2.0, 6.0, rep = false), false)
++        assertEquals(1450.0, rw.fb, 0.0)
++        assertNull(rw.fcPerp)
++    }
++
++    @Test
++    fun `size factor applies to Fb for 2 and 3 inch decking except Redwood`() {
++        val s = Selection("Coast Sitka Spruce", "Select")
++        assertEquals(1.10, Nds2024Decking.resolve(s, m(2.0, 6.0, true), false).sizeFactorFb, 0.0)
++        assertEquals(1.04, Nds2024Decking.resolve(s, m(3.0, 6.0, true), false).sizeFactorFb, 0.0)
++        assertEquals(1.0, Nds2024Decking.resolve(s, m(4.0, 6.0, true), false).sizeFactorFb, 0.0)
++        // Redwood prints its own 2" thick values: no size factor
++        assertEquals(1.0, Nds2024Decking.resolve(Selection("Redwood", "Commercial"), m(2.0, 8.0, true), false).sizeFactorFb, 0.0)
++        // a thickness with no printed size factor
++        blocks { Nds2024Decking.resolve(s, m(2.5, 6.0, true), false) }
++    }
++
++    @Test
++    fun `Redwood blocks have their own size cells`() {
++        // Deck Heart 2" thick 4" wide: 400 / 450 / Fc-perp 420 / E 900,000 / Emin 330,000 / G 0.37
++        val dh = Nds2024Decking.resolve(Selection("Redwood", "Deck Heart"), m(2.0, 4.0, false), false)
++        assertEquals(listOf(400.0, 900_000.0, 330_000.0, 0.37), vals(dh))
++        assertEquals(420.0, dh.fcPerp!!, 0.0)
++        assertEquals(800.0, Nds2024Decking.resolve(Selection("Redwood", "Deck Common"), m(2.0, 6.0, true), false).fb, 0.0)
++        blocks { Nds2024Decking.resolve(Selection("Redwood", "Deck Heart"), m(2.0, 6.0, false), false) }   // 4" wide only
++        blocks { Nds2024Decking.resolve(Selection("Redwood", "Select"), m(2.0, 4.0, false), false) }        // 6" & wider
++        blocks { Nds2024Decking.resolve(Selection("Redwood", "Select"), m(3.0, 6.0, false), false) }        // 2" thick only
++    }
++
++    @Test
++    fun `member must lie inside the printed size cell`() {
++        val pl = Selection("Hem-Fir", "Select Dex")            // PLIB: 2"-4" thick, 6"-8" wide
++        Nds2024Decking.resolve(pl, m(3.0, 8.0, true), false)
++        blocks { Nds2024Decking.resolve(pl, m(3.0, 10.0, true), false) }
++        blocks { Nds2024Decking.resolve(pl, m(3.0, 4.0, true), false) }
++        blocks { Nds2024Decking.resolve(pl, m(5.0, 6.0, true), false) }
++        // 4" & wider
++        Nds2024Decking.resolve(Selection("Hem-Fir (North)", "Commercial"), m(2.0, 14.0, true), false)
++        blocks { Nds2024Decking.resolve(Selection("Hem-Fir (North)", "Commercial"), m(2.0, 3.0, true), false) }
++    }
++
++    @Test
++    fun `load must be on the wide face`() {
++        assertTrue(blocks { Nds2024Decking.resolve(Selection("Hem-Fir (North)", "Select"), m(2.0, 6.0, true, wide = false), false) }.contains("wide face"))
++    }
++
++    @Test
++    fun `wet service factors and the 1150 psi threshold`() {
++        val s = Selection("Coast Sitka Spruce", "Commercial")      // single 1,050, repetitive 1,200, Fc-perp 455 (Commercial 4" & wider)
++        fun cm(t: Double, rep: Boolean) = Nds2024Decking.resolve(s, m(t, 6.0, rep), true).wetService
++        // 2": 1,050 x 1.10 = 1,155 > 1,150 -> 0.85 ; 3": 1,050 x 1.04 = 1,092 -> 1.0 ; 4": 1,050 -> 1.0
++        assertEquals(0.85, cm(2.0, false).fb, 0.0)
++        assertEquals(1.0, cm(3.0, false).fb, 0.0)
++        assertEquals(1.0, cm(4.0, false).fb, 0.0)
++        // repetitive, 3": 1,200 x 1.04 = 1,248 > 1,150 -> 0.85
++        assertEquals(0.85, cm(3.0, true).fb, 0.0)
++        val w = cm(4.0, true)
++        assertEquals(listOf(0.67, 0.9, 0.9), listOf(w.fcPerp, w.e, w.eMin))
++        // dry service takes no CM
++        val d = Nds2024Decking.resolve(s, m(2.0, 6.0, true), false).wetService
++        assertEquals(listOf(1.0, 1.0, 1.0, 1.0), listOf(d.fb, d.fcPerp, d.e, d.eMin))
++    }
++
++    @Test
++    fun `Southern Pine surfaced dry and green blocks`() {
++        val dry = Selection("Southern Pine", "Select", surfacing = Surfacing.SURFACED_DRY)
++        val green = Selection("Southern Pine", "Select", surfacing = Surfacing.SURFACED_GREEN)
++        assertTrue(blocks { Nds2024Decking.resolve(Selection("Southern Pine", "Select"), m(4.0, 6.0, true), false) }.contains("surfaced"))
++        // surfaced dry Select: 1,400 / 1,650 / Fc-perp 565 / E 1,600,000 / Emin 580,000 / G 0.55
++        val d = Nds2024Decking.resolve(dry, m(2.0, 6.0, true), false)
++        assertEquals(listOf(1650.0, 1_600_000.0, 580_000.0, 0.55), vals(d))
++        assertEquals(565.0, d.fcPerp!!, 0.0)
++        assertEquals(1.10, d.sizeFactorFb, 0.0)
++        // surfaced green Select 2-1/2"-4" thick: 1,150 / 1,300 / 375 / 1,400,000 / 510,000
++        val g = Nds2024Decking.resolve(green, m(3.0, 6.0, false), true)
++        assertEquals(listOf(1150.0, 1_400_000.0, 510_000.0, 0.55), vals(g))
++        assertEquals(375.0, g.fcPerp!!, 0.0)
++        assertEquals(listOf(1.0, 1.0, 1.0, 1.0), listOf(g.wetService.fb, g.wetService.fcPerp, g.wetService.e, g.wetService.eMin))
++        // wet service on surfaced dry: use the surfaced green block, no CM
++        val w = Nds2024Decking.resolve(dry, m(4.0, 6.0, true), true)
++        assertTrue(w.usedSurfacedGreenForWetService)
++        assertEquals(listOf(1300.0, 1_400_000.0, 510_000.0, 0.55), vals(w))
++        assertEquals(375.0, w.fcPerp!!, 0.0)
++        assertEquals(listOf(1.0, 1.0, 1.0, 1.0), listOf(w.wetService.fb, w.wetService.fcPerp, w.wetService.e, w.wetService.eMin))
++        // 2" thick surfaced dry in wet service: no surfaced green value is printed for 2" thick
++        assertTrue(blocks { Nds2024Decking.resolve(dry, m(2.0, 6.0, true), true) }.contains("2-1/2"))
++        // a surfacing note on any other species is not printed
++        blocks { Nds2024Decking.resolve(Selection("Hem-Fir (North)", "Select", surfacing = Surfacing.SURFACED_DRY), m(2.0, 6.0, true), false) }
++    }
++
++    @Test
++    fun `unprinted selections are blocked`() {
++        blocks { Nds2024Decking.resolve(Selection("Birch", "Select"), m(2.0, 6.0, true), false) }
++        blocks { Nds2024Decking.resolve(Selection("Hem-Fir", "Stud"), m(2.0, 6.0, true), false) }
++        // Hem-Fir "Select Dex" is PLIB only
++        blocks { Nds2024Decking.resolve(Selection("Hem-Fir", "Select Dex", "WWPA"), m(2.0, 6.0, true), false) }
++    }
++}
