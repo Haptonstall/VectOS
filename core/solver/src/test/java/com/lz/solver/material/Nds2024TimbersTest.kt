@@ -88,15 +88,34 @@ class Nds2024TimbersTest {
     }
 
     @Test
-    fun `size factor applies to Fb above 12 inches deep on the narrow face`() {
+    fun `size factor applies to Fb above 12 inches deep`() {
         // (12/d)^(1/9), hand calculated: d = 14: 0.98302 ; 16: 0.96854 ; 24: 0.92587
         assertEquals(0.98302, Nds2024Timbers.sizeFactorFb(14.0), 5e-6)
         assertEquals(0.96854, Nds2024Timbers.sizeFactorFb(16.0), 5e-6)
         assertEquals(0.92587, Nds2024Timbers.sizeFactorFb(24.0), 5e-6)
         assertEquals(1.0, Nds2024Timbers.sizeFactorFb(12.0), 0.0)
         assertEquals(1.0, Nds2024Timbers.sizeFactorFb(10.0), 0.0)
-        // page prints CF for narrow-face loads only
-        assertEquals(1.0, Nds2024Timbers.sizeFactorFb(24.0, loadOnNarrowFace = false), 0.0)
+    }
+
+    @Test
+    fun `classification from dimensions follows NDS 4_1_3_3 and 4_1_3_4`() {
+        // Posts and Timbers: width not more than 2" greater than thickness; Beams and Stringers: more than 2"
+        assertEquals(pt, Nds2024Timbers.classify(5.0, 5.0))
+        assertEquals(pt, Nds2024Timbers.classify(5.0, 7.0))     // 7 - 5 = 2, not more than 2
+        assertEquals(bs, Nds2024Timbers.classify(5.0, 8.0))
+        assertEquals(pt, Nds2024Timbers.classify(6.0, 8.0))
+        assertEquals(bs, Nds2024Timbers.classify(6.0, 10.0))
+        assertEquals(pt, Nds2024Timbers.classify(8.0, 6.0))     // either order
+        assertEquals(bs, Nds2024Timbers.classify(16.0, 8.0))
+        assertEquals(pt, Nds2024Timbers.classify(12.0, 12.0))
+        blocks { Nds2024Timbers.classify(4.0, 12.0) }           // thinner than 5" nominal is not timber
+        // species printed as "5x5 and Larger" are not split; others follow the dimensions
+        assertEquals(big, Nds2024Timbers.sizeClassFor("Southern Pine", 6.0, 12.0))
+        assertEquals(big, Nds2024Timbers.sizeClassFor("Baldcypress", 5.0, 5.0))
+        assertEquals(bs, Nds2024Timbers.sizeClassFor("Alaska Cedar", 6.0, 12.0))
+        assertEquals(pt, Nds2024Timbers.sizeClassFor("Alaska Cedar", 6.0, 8.0))
+        blocks { Nds2024Timbers.sizeClassFor("Southern Pine", 4.0, 12.0) }
+        blocks { Nds2024Timbers.sizeClassFor("Birch", 6.0, 8.0) }
     }
 
     @Test

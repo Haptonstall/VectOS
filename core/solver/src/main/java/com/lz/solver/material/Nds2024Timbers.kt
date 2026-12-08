@@ -10,8 +10,8 @@ package com.lz.solver.material
  *  - Rows are selected by species, grade, size classification and, where a species is printed as separate row sets
  *    per agency (Douglas Fir-Larch and Sitka Spruce: PLIB and WWPA), by agency. Grade names are matched ignoring case
  *    and spaces, so "No.1" and "No. 1" (printed both ways) are the same grade; "Dense" grades are separate grades.
- *  - Size factor CF: Fb only, (12/d)^(1/9) for d > 12 in., else 1.0; Ft and Fc 1.0. The page gives it for loads on
- *    the narrow face only.
+ *  - Size factor CF: Fb only, (12/d)^(1/9) for d > 12 in., else 1.0; Ft and Fc 1.0. NDS 4.3.6.2 (Eq. 4.3-1) defines d as
+ *    the depth of the rectangular bending member, 5" or thicker (the Table 4D page words this as loads on the narrow face).
  *  - Flat use Cfu applies only to rows classified "Beams and Stringers", by grade: Select Structural Fb 0.86, E and
  *    Emin 1.00; No.1 Fb 0.74, E and Emin 0.90; No.2 none; other properties 1.00.
  *  - Wet service CM: Fb 1.00, Ft 1.00, Fv 1.00, Fc-perp 0.67, Fc 0.91, E and Emin 1.00. Southern Pine and Mixed
@@ -19,10 +19,11 @@ package com.lz.solver.material
  *    There are no CM threshold tests in Table 4D.
  *
  * Assumptions and gaps (flagged):
- *  - The caller supplies the size classification. How a timber's dimensions map to "Beams and Stringers" or "Posts
- *    and Timbers" is defined in NDS 4.1.3 / Table 1B, which is not in the Supplement and is not encoded here.
- *  - CF is applied only when [sizeFactorFb] is told the load is on the narrow face; for a wide-face (flatwise)
- *    load it returns 1.0 because the page prints CF for narrow-face loads only (flat use is then Cfu).
+ *  - Size classification from dimensions follows NDS 4.1.3.3 / 4.1.3.4 ([classify]): both use nominal sizes; Beams
+ *    and Stringers are 5" (nominal) or thicker with the width more than 2" greater than the thickness, Posts and
+ *    Timbers are at least 5" x 5" with the width not more than 2" greater than the thickness. Species printed under the
+ *    single "5x5 and Larger" classification are not split ([sizeClassFor]). NDS 4.1.5.3 requires the net GREEN dressed
+ *    sizes (Table 1A/1B) in capacity computations for 5" and thicker lumber; section properties are not handled here.
  *  - Flat use is blocked for the "5 x 5 and Larger" classification (Baldcypress, Southern Pine, Mixed Southern Pine):
  *    the page gives Cfu for "Beams and Stringers" only, and those rows are not classified that way. It is also blocked
  *    for the Dense grades printed in Beams and Stringers (Douglas Fir-Larch "Dense Select Structural",
@@ -96,10 +97,38 @@ internal object Nds2024Timbers {
         )
     }
 
-    /** Size factor on Fb for a member of depth [depthIn]; Ft and Fc take 1.0 (see the class comment for wide-face loads). */
-    fun sizeFactorFb(depthIn: Double, loadOnNarrowFace: Boolean = true): Double {
+    /**
+     * Size factor on Fb, CF = (12/d)^(1/9) <= 1.0 (NDS Eq. 4.3-1) for a bending member whose depth in the bending plane is
+     * [depthIn]; Ft and Fc take 1.0.
+     */
+    fun sizeFactorFb(depthIn: Double): Double {
         require(depthIn > 0.0) { "depth must be positive" }
-        return if (loadOnNarrowFace && depthIn > 12.0) Math.pow(12.0 / depthIn, 1.0 / 9.0) else 1.0
+        return if (depthIn > 12.0) Math.pow(12.0 / depthIn, 1.0 / 9.0) else 1.0
+    }
+
+    /**
+     * NDS 4.1.3.3 / 4.1.3.4 from the nominal dimensions (either order): the thickness is the smaller one. Below 5" thick is
+     * not timber. Beams and Stringers: width more than 2" greater than the thickness; Posts and Timbers: not more than 2".
+     */
+    fun classify(nominalDimensionAIn: Double, nominalDimensionBIn: Double): SizeClass {
+        val t = Math.min(nominalDimensionAIn, nominalDimensionBIn)
+        val w = Math.max(nominalDimensionAIn, nominalDimensionBIn)
+        if (t < 5.0) blocked("A ${t}\" nominal thickness is not timber (NDS 4.1.3.3 and 4.1.3.4 start at 5\" nominal).")
+        return if (w - t > 2.0) SizeClass.BEAMS_AND_STRINGERS else SizeClass.POSTS_AND_TIMBERS
+    }
+
+    /**
+     * The size classification under which Table 4D prints [species] for these nominal dimensions: the single
+     * "5x5 and Larger" classification where the species is printed that way, else [classify].
+     */
+    fun sizeClassFor(species: String, nominalDimensionAIn: Double, nominalDimensionBIn: Double): SizeClass {
+        val classes = Nds2024Table4D.rows.filter { norm(it.species) == norm(species) }.map { classOf(it) }.distinct()
+        if (classes.isEmpty()) blocked("Table 4D prints no species \"$species\".")
+        if (classes == listOf(SizeClass.FIVE_BY_FIVE_AND_LARGER)) {
+            classify(nominalDimensionAIn, nominalDimensionBIn)   // still rejects non-timber sizes
+            return SizeClass.FIVE_BY_FIVE_AND_LARGER
+        }
+        return classify(nominalDimensionAIn, nominalDimensionBIn)
     }
 
     /** Flat use factors for a Beams and Stringers row, by grade; blocked where Table 4D does not print them. */
