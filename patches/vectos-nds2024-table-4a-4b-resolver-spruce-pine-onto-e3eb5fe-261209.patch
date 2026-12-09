@@ -1,0 +1,724 @@
+diff --git a/core/solver/src/main/java/com/lz/solver/material/Nds2024DimensionLumber.kt b/core/solver/src/main/java/com/lz/solver/material/Nds2024DimensionLumber.kt
+new file mode 100644
+index 0000000..9da4de1
+--- /dev/null
++++ b/core/solver/src/main/java/com/lz/solver/material/Nds2024DimensionLumber.kt
+@@ -0,0 +1,197 @@
++package com.lz.solver.material
++
++import com.lz.solver.material.Nds2024DimensionLumberFactors.GradeFamily
++
++/**
++ * NDS 2024 Supplement Table 4A (all species except Southern Pine) and Table 4B (Southern Pine, Mixed Southern Pine, and
++ * Spruce Pine derived from Mixed Southern Pine): row selection by printed species block and grade, and the Table 4A / 4B
++ * adjustment factors, for any species in those tables rather than only the ones the app enumerates today. Solver-side only: it
++ * is not yet reachable from the material model (that needs the catalog id on the wood material, a separate patch).
++ * Anything the printed pages do not settle throws [CodeDataBlockedException]; nothing is filled from another edition or guessed.
++ *
++ * Table 4A: the species block is selected by its printed name (matched ignoring case and spaces; the "(North)" and "(South)"
++ * blocks are separate species). Grades are matched ignoring case and spaces. Seven blocks print one combined grade "No. 1/ No. 2";
++ * a request for No. 1 or No. 2 on one of those uses it (noted in [Resolved.notes]). "No. 1 & Btr" exists only in the four blocks that print it.
++ * Size cells are enforced ("2" & wider", or "2" - 4" wide" for Construction, Standard and Utility). Size factors are the Table 4A
++ * CF table (Stud 8" and wider uses No. 3), then Cfu, Cr and CM per [Nds2024DimensionLumberFactors]; the CM test for Fc uses (Fc)(CF).
++ *
++ * Table 4B: the tabulated values depend on the member width (rows for 2"-4", 5"-6", 8", 10" and 12" wide; Construction, Standard
++ * and Utility only for 4" wide, served here for nominal widths 2" to 4"). Widths of 14" and wider use the 12" row with the page's
++ * CF = 0.9 on Fb, Ft and Fc. CF is otherwise already in the tabulated values; for 4" thick lumber 8" to 12" wide the page lets Fb be
++ * multiplied by CF = 1.1, which is applied only when the caller asks for it. The CM test for Fc uses the tabulated (Fc). A grade request
++ * for No. 3 or Stud uses the printed "No.3 and Stud" row.
++ * Spruce Pine is derived by [Nds2024SprucePine] from the Mixed Southern Pine row of the same grade and width; it has no specific gravity.
++ *
++ * Assumptions (flagged, please confirm):
++ *  - Widths that are not printed nominal widths (7", 9", 11", 13") block rather than rounding to a neighbouring width.
++ *  - Table 4B, wider than 12": CF 0.9 and the optional CF 1.1 are not combined; asking for both blocks.
++ *  - Table 4B Fc wet service test uses the tabulated Fc, as printed, without the 0.9 for members wider than 12".
++ *  - The "surfaced dry Dense Structural 86/72/65" parenthesis on the Table 4B wet service text has no row in the 2024 table to apply to.
++ *  - The combined-species lowest-value rule is in [Nds2024CombinedSpecies].
++ */
++internal object Nds2024DimensionLumber {
++
++    data class Selection(
++        /** A printed Table 4A species block, or "SOUTHERN PINE", "MIXED SOUTHERN PINE" or "SPRUCE PINE" (Table 4B). */
++        val species: String,
++        val grade: String,
++        /** Optional grading rules agency; must be printed for the block when given. */
++        val agency: String? = null
++    )
++
++    data class Member(
++        /** Smaller nominal dimension in inches: 2, 3 or 4. */
++        val nominalThicknessIn: Double,
++        /** Larger nominal dimension (width, or depth when used edgewise) in inches. */
++        val nominalWidthIn: Double,
++        /** Load on the wide face: Cfu applies to Fb. */
++        val flatwise: Boolean = false,
++        /** The user's repetitive member input (Cr = 1.15). */
++        val repetitive: Boolean = false,
++        /** Table 4B only: apply the permitted CF = 1.1 to Fb for 4" thick lumber 8" to 12" wide. */
++        val applyOptionalSouthernPineSizeFactor: Boolean = false
++    )
++
++    /** Reference values in psi as printed (or derived, for Spruce Pine), plus the factors to multiply them by. */
++    data class Resolved(
++        val table: String,
++        val species: String,
++        val gradeUsed: String,
++        val fb: Double, val ft: Double, val fv: Double, val fcPerp: Double, val fc: Double,
++        val e: Double, val eMin: Double,
++        /** Null for Spruce Pine (none is printed). */
++        val specificGravity: Double?,
++        val cfFb: Double, val cfFt: Double, val cfFc: Double,
++        val cfuFb: Double,
++        val crFb: Double,
++        val wetService: Nds2024DimensionLumberFactors.WetServiceFactors,
++        val notes: List<String>
++    )
++
++    private fun norm(s: String) = s.filter { !it.isWhitespace() }.lowercase()
++
++    fun resolve(sel: Selection, member: Member, wetService: Boolean): Resolved =
++        when (norm(sel.species)) {
++            "southernpine", "mixedsouthernpine", "sprucepine" -> resolve4B(sel, member, wetService)
++            else -> resolve4A(sel, member, wetService)
++        }
++
++    // ---- Table 4A ------------------------------------------------------------------------------------------------
++
++    private val sizeNumber = Regex("""(\d+)"""")
++
++    private fun familyOf(grade: String): GradeFamily = when (norm(grade)) {
++        "selectstructural", "no.1&btr", "no.1", "no.1/no.2", "no.2", "no.3" -> GradeFamily.STRUCTURAL
++        "stud" -> GradeFamily.STUD
++        "construction", "standard" -> GradeFamily.CONSTRUCTION_STANDARD
++        "utility" -> GradeFamily.UTILITY
++        else -> blocked("No size factor family for grade \"$grade\".")
++    }
++
++    private fun resolve4A(sel: Selection, m: Member, wet: Boolean): Resolved {
++        Nds2024DimensionLumberFactors.checkThickness(m.nominalThicknessIn)
++        val block = Nds2024Table4A.rows.filter { norm(it.species) == norm(sel.species) }
++        if (block.isEmpty()) blocked("Table 4A prints no species block \"${sel.species}\".")
++        if (sel.agency != null && block.none { sel.agency in it.gradingRulesAgencies }) {
++            blocked("Table 4A prints ${block[0].species} for ${block[0].gradingRulesAgencies}, not for ${sel.agency}.")
++        }
++        val notes = mutableListOf<String>()
++        fun find(grade: String) = block.firstOrNull { norm(it.grade) == norm(grade) }
++        var row = find(sel.grade)
++        if (row == null && norm(sel.grade) in setOf("no.1", "no.2")) {
++            row = find("No. 1/ No. 2")?.also { notes += "${block[0].species} prints one combined grade \"No. 1/ No. 2\"; used for ${sel.grade}." }
++        }
++        row ?: blocked("Table 4A prints no grade \"${sel.grade}\" for ${block[0].species}; printed: ${block.map { it.grade }}.")
++
++        val widths = sizeNumber.findAll(row.sizeClassification).map { it.groupValues[1].toDouble() }.toList()
++        val inCell = if (row.sizeClassification.contains("wider")) m.nominalWidthIn >= widths[0]
++        else m.nominalWidthIn >= widths[0] && m.nominalWidthIn <= widths[1]
++        if (!inCell) blocked("Table 4A prints ${row.grade} for ${row.sizeClassification}, not for a ${m.nominalWidthIn}\" wide member.")
++
++        if (norm(row.grade) == "stud" && m.nominalWidthIn >= 8.0) {
++            row = find("No. 3") ?: blocked("Table 4A prints no No. 3 for ${block[0].species} to use for Stud 8\" and wider.")
++            notes += "Stud 8\" and wider: No. 3 grade values and size factors used."
++        }
++        val cf = Nds2024DimensionLumberFactors.sizeFactors(familyOf(row.grade), m.nominalThicknessIn, m.nominalWidthIn)
++        val cm = if (!wet) Nds2024DimensionLumberFactors.noWetService
++        else Nds2024DimensionLumberFactors.wetService(row.fb * cf.fb, row.fc * cf.fc)
++        return Resolved(
++            table = "4A", species = row.species, gradeUsed = row.grade,
++            fb = row.fb.toDouble(), ft = row.ft.toDouble(), fv = row.fv.toDouble(), fcPerp = row.fcPerp.toDouble(), fc = row.fc.toDouble(),
++            e = row.e.toDouble(), eMin = row.eMin.toDouble(), specificGravity = row.specificGravity,
++            cfFb = cf.fb, cfFt = cf.ft, cfFc = cf.fc,
++            cfuFb = if (m.flatwise) Nds2024DimensionLumberFactors.flatUseCfu(m.nominalThicknessIn, m.nominalWidthIn) else 1.0,
++            crFb = Nds2024DimensionLumberFactors.repetitiveCr(m.repetitive), wetService = cm, notes = notes
++        )
++    }
++
++    // ---- Table 4B ------------------------------------------------------------------------------------------------
++
++    private fun printed4BGrade(requested: String): String {
++        val n = norm(requested)
++        return when (n) {
++            "no.3", "stud", "no.3andstud" -> "No.3 and Stud"
++            else -> Nds2024Table4B.rows.map { it.grade }.distinct().firstOrNull { norm(it) == n }
++                ?: blocked("Table 4B prints no grade \"$requested\".")
++        }
++    }
++
++    private fun widthClassification(grade: String, w: Double): Pair<String, Boolean> {
++        val csu = norm(grade) in setOf("construction", "standard", "utility")
++        if (csu) {
++            if (w < 2.0 || w > 4.0) blocked("Table 4B prints $grade for 4\" wide lumber (served here for nominal widths of 2\" to 4\"), not ${w}\".")
++            return "4\" wide" to false
++        }
++        return when {
++            w == 2.0 || w == 3.0 || w == 4.0 -> "2\" - 4\" wide" to false
++            w == 5.0 || w == 6.0 -> "5\" - 6\" wide" to false
++            w == 8.0 -> "8\" wide" to false
++            w == 10.0 -> "10\" wide" to false
++            w == 12.0 -> "12\" wide" to false
++            w >= 14.0 && w % 2.0 == 0.0 -> "12\" wide" to true
++            else -> blocked("Table 4B prints widths of 2\"-4\", 5\"-6\", 8\", 10\" and 12\" (14\" and wider use CF 0.9 on 12\"), not ${w}\".")
++        }
++    }
++
++    private fun resolve4B(sel: Selection, m: Member, wet: Boolean): Resolved {
++        Nds2024DimensionLumberFactors.checkThickness(m.nominalThicknessIn)
++        if (sel.agency != null && sel.agency != "SPIB") blocked("Table 4B is graded to SPIB rules, not ${sel.agency}.")
++        val notes = mutableListOf<String>()
++        val spruce = norm(sel.species) == "sprucepine"
++        val baseSpecies = if (spruce) "MIXED SOUTHERN PINE" else sel.species.trim().uppercase().replace(Regex("\\s+"), " ")
++        val grade = printed4BGrade(sel.grade)
++        if (norm(grade) != norm(sel.grade)) notes += "Requested ${sel.grade}: the printed Table 4B grade \"$grade\" is used."
++        val (widthClass, wider) = widthClassification(grade, m.nominalWidthIn)
++        val row = Nds2024Table4B.find(baseSpecies, grade, widthClass)
++            ?: blocked("Table 4B prints no $baseSpecies $grade $widthClass.")
++
++        val v = if (spruce) {
++            notes += "Spruce Pine derived from Mixed Southern Pine $grade $widthClass (Table 4B footnote 3); no specific gravity is printed."
++            Nds2024SprucePine.from4B(grade, widthClass)
++        } else Nds2024SprucePine.Values(row.fb, row.ft, row.fv, row.fcPerp, row.fc, row.e, row.eMin)
++
++        var cfFb = 1.0
++        var cfOther = 1.0
++        if (wider) { cfFb = 0.9; cfOther = 0.9; notes += "Wider than 12\": the 12\" wide values times CF 0.9 on Fb, Ft and Fc." }
++        if (m.applyOptionalSouthernPineSizeFactor) {
++            if (wider) blocked("The optional CF 1.1 and the CF 0.9 for lumber wider than 12\" are not combined (not settled by the page).")
++            if (m.nominalThicknessIn != 4.0 || m.nominalWidthIn < 8.0 || m.nominalWidthIn > 12.0) {
++                blocked("The Table 4B optional CF 1.1 is printed for 4\" thick lumber 8\" and wider (up to 12\" here).")
++            }
++            cfFb = 1.1
++            notes += "Optional Table 4B CF 1.1 applied to Fb."
++        }
++        val cm = if (!wet) Nds2024DimensionLumberFactors.noWetService
++        else Nds2024DimensionLumberFactors.wetService(v.fb * cfFb, v.fc.toDouble())
++        return Resolved(
++            table = "4B", species = if (spruce) "SPRUCE PINE" else row.species, gradeUsed = grade,
++            fb = v.fb.toDouble(), ft = v.ft.toDouble(), fv = v.fv.toDouble(), fcPerp = v.fcPerp.toDouble(), fc = v.fc.toDouble(),
++            e = v.e.toDouble(), eMin = v.eMin.toDouble(), specificGravity = if (spruce) null else row.specificGravity,
++            cfFb = cfFb, cfFt = cfOther, cfFc = cfOther,
++            cfuFb = if (m.flatwise) Nds2024DimensionLumberFactors.flatUseCfu(m.nominalThicknessIn, m.nominalWidthIn) else 1.0,
++            crFb = Nds2024DimensionLumberFactors.repetitiveCr(m.repetitive), wetService = cm, notes = notes
++        )
++    }
++
++    private fun blocked(reason: String): Nothing = throw CodeDataBlockedException(reason)
++}
+diff --git a/core/solver/src/main/java/com/lz/solver/material/Nds2024DimensionLumberFactors.kt b/core/solver/src/main/java/com/lz/solver/material/Nds2024DimensionLumberFactors.kt
+new file mode 100644
+index 0000000..ff95802
+--- /dev/null
++++ b/core/solver/src/main/java/com/lz/solver/material/Nds2024DimensionLumberFactors.kt
+@@ -0,0 +1,112 @@
++package com.lz.solver.material
++
++/**
++ * The adjustment factors printed on the NDS 2024 Supplement "Table 4A Adjustment Factors" and "Table 4B Adjustment Factors"
++ * pages (the Table 4F and 4G pages print the same factors; those resolvers carry their own copies for now). Pure tables:
++ * nothing here looks at species or grade rows. A width or thickness the tables do not print blocks with
++ * [CodeDataBlockedException]; nothing is interpolated or rounded to a neighbouring width.
++ *
++ *  - Size factor CF (Table 4A) for Fb (thickness 2" and 3" / 4" columns), Ft and Fc by grade family and nominal width.
++ *    Stud 8" and wider takes the No. 3 grade values and size factors, which the caller resolves.
++ *  - Flat use factor Cfu (Fb): thickness 2" and 3" / 4" columns by width; "-" for 2" and 3" wide in the 4" column blocks.
++ *  - Repetitive member factor Cr = 1.15 when the user marks the member repetitive (the NDS 4.3.9 conditions are theirs).
++ *  - Wet service factor CM: Fb 0.85 (1.0 when the value tested, (Fb)(CF), is <= 1,150 psi), Ft 1.0, Fv 0.97, Fc-perp 0.67, Fc 0.8
++ *    (1.0 when the value tested is <= 750 psi), E and Emin 0.9. The value tested for Fc is (Fc)(CF) on the Table 4A page and
++ *    (Fc) on the Table 4B page, so the caller passes the value to test.
++ *
++ * Assumption (flagged): "Width (depth)" is the larger nominal dimension of the piece, "Thickness (breadth)" the smaller,
++ * whether the member is used edgewise or flatwise.
++ */
++internal object Nds2024DimensionLumberFactors {
++
++    enum class GradeFamily {
++        /** Select Structural, No. 1 & Btr, No. 1, No. 1/No. 2, No. 2, No. 3 (12" base width). */
++        STRUCTURAL,
++        STUD,
++        CONSTRUCTION_STANDARD,
++        UTILITY
++    }
++
++    data class SizeFactors(val fb: Double, val ft: Double, val fc: Double)
++
++    data class WetServiceFactors(
++        val fb: Double, val ft: Double, val fv: Double, val fcPerp: Double, val fc: Double, val e: Double, val eMin: Double
++    )
++
++    fun checkThickness(nominalThicknessIn: Double) {
++        if (nominalThicknessIn != 2.0 && nominalThicknessIn != 3.0 && nominalThicknessIn != 4.0) {
++            blocked("The Supplement dimension lumber tables are for 2\", 3\" and 4\" thick lumber, not $nominalThicknessIn\".")
++        }
++    }
++
++    /** Index into the printed width rows 2/3/4, 5, 6, 8, 10, 12, 14 and wider; other widths are not printed. */
++    private fun widthRow(w: Double): Int = when {
++        w == 2.0 || w == 3.0 || w == 4.0 -> 0
++        w == 5.0 -> 1
++        w == 6.0 -> 2
++        w == 8.0 -> 3
++        w == 10.0 -> 4
++        w == 12.0 -> 5
++        w >= 14.0 && w % 2.0 == 0.0 -> 6
++        else -> blocked("The size factor table prints nominal widths of 2\", 3\", 4\", 5\", 6\", 8\", 10\", 12\" and 14\" and wider, not $w\".")
++    }
++
++    private val fbThin = doubleArrayOf(1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 0.9)     // Fb, 2" and 3" thick
++    private val fb4 = doubleArrayOf(1.5, 1.4, 1.3, 1.3, 1.2, 1.1, 1.0)        // Fb, 4" thick
++    private val ft = doubleArrayOf(1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 0.9)
++    private val fc = doubleArrayOf(1.15, 1.1, 1.1, 1.05, 1.0, 1.0, 0.9)
++
++    fun sizeFactors(family: GradeFamily, nominalThicknessIn: Double, nominalWidthIn: Double): SizeFactors {
++        checkThickness(nominalThicknessIn)
++        val thin = nominalThicknessIn < 4.0
++        val w = nominalWidthIn
++        return when (family) {
++            GradeFamily.STRUCTURAL -> {
++                val i = widthRow(w)
++                SizeFactors(if (thin) fbThin[i] else fb4[i], ft[i], fc[i])
++            }
++            GradeFamily.STUD -> when (widthRow(w)) {
++                0 -> SizeFactors(1.1, 1.1, 1.05)
++                1, 2 -> SizeFactors(1.0, 1.0, 1.0)
++                else -> blocked("Stud 8\" and wider takes the No. 3 grade values and size factors.")
++            }
++            GradeFamily.CONSTRUCTION_STANDARD -> {
++                if (widthRow(w) != 0) blocked("Construction and Standard are printed for 2\", 3\" and 4\" widths.")
++                SizeFactors(1.0, 1.0, 1.0)
++            }
++            GradeFamily.UTILITY -> when (w) {
++                4.0 -> SizeFactors(1.0, 1.0, 1.0)
++                2.0, 3.0 ->
++                    if (thin) SizeFactors(0.4, 0.4, 0.6)
++                    else blocked("No Fb size factor is printed for 4\" thick Utility 2\" and 3\" wide.")
++                else -> blocked("Utility is printed for 2\", 3\" and 4\" widths.")
++            }
++        }
++    }
++
++    fun flatUseCfu(nominalThicknessIn: Double, nominalWidthIn: Double): Double {
++        checkThickness(nominalThicknessIn)
++        val thin = nominalThicknessIn < 4.0
++        return when {
++            nominalWidthIn == 2.0 || nominalWidthIn == 3.0 ->
++                if (thin) 1.0 else blocked("No flat use factor is printed for 4\" thick, 2\" or 3\" wide lumber.")
++            nominalWidthIn == 4.0 -> if (thin) 1.1 else 1.0
++            nominalWidthIn == 5.0 -> if (thin) 1.1 else 1.05
++            nominalWidthIn == 6.0 || nominalWidthIn == 8.0 -> if (thin) 1.15 else 1.05
++            nominalWidthIn >= 10.0 && nominalWidthIn % 2.0 == 0.0 -> if (thin) 1.2 else 1.1
++            else -> blocked("Flat use factors are printed for nominal widths of 2\", 3\", 4\", 5\", 6\", 8\" and 10\" and wider, not $nominalWidthIn\".")
++        }
++    }
++
++    fun repetitiveCr(repetitive: Boolean): Double = if (repetitive) 1.15 else 1.0
++
++    /** [fbTested] is (Fb)(CF); [fcTested] is (Fc)(CF) for Table 4A and (Fc) for Table 4B. */
++    fun wetService(fbTested: Double, fcTested: Double): WetServiceFactors = WetServiceFactors(
++        fb = if (fbTested <= 1150.0) 1.0 else 0.85, ft = 1.0, fv = 0.97, fcPerp = 0.67,
++        fc = if (fcTested <= 750.0) 1.0 else 0.8, e = 0.9, eMin = 0.9
++    )
++
++    val noWetService = WetServiceFactors(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
++
++    private fun blocked(reason: String): Nothing = throw CodeDataBlockedException(reason)
++}
+diff --git a/core/solver/src/main/java/com/lz/solver/material/Nds2024SprucePine.kt b/core/solver/src/main/java/com/lz/solver/material/Nds2024SprucePine.kt
+new file mode 100644
+index 0000000..a43ac41
+--- /dev/null
++++ b/core/solver/src/main/java/com/lz/solver/material/Nds2024SprucePine.kt
+@@ -0,0 +1,58 @@
++package com.lz.solver.material
++
++import java.math.BigDecimal
++import java.math.RoundingMode
++
++/**
++ * Spruce Pine graded to SPIB rules is not tabulated. Table 4B footnote 3 (and Table 4D footnote 2, with the same factors and
++ * rounding text) derives it from the Mixed Southern Pine values: multiply by the conversion factor for each property (Fb 0.78,
++ * Ft 0.78, Fv 0.98, Fc-perp 0.73, Fc 0.78, E and Emin 0.82; held in [Nds2024Table4B.sprucePineConversion]) and round
++ *  - E to the nearest 100,000 psi and Emin to the nearest 10,000 psi,
++ *  - Fv and Fc-perp down to the next lower multiple of 5 psi,
++ *  - Fb, Ft and Fc down to the next lower multiple of 50 psi if 1,000 psi or greater, otherwise of 25 psi.
++ * The products are formed exactly (decimal arithmetic) before rounding. No specific gravity is printed for Spruce Pine, so none
++ * is returned.
++ *
++ * Assumptions (flagged, please confirm):
++ *  - The footnote prints "to the nearest 100,000 psi for E; to the nearest 10,000 psi for E". The second one is read as Emin.
++ *  - "1,000 psi or greater" is tested on the product before rounding.
++ *  - "Nearest" rounds a tie upward; Emin is the Mixed Southern Pine Emin times 0.82 (not derived from the rounded E).
++ *  - Table 4D footnote 2 is applied to the Mixed Southern Pine 5x5-and-larger rows, which are printed as wet service values, so the
++ *    result is also a wet service value (see [Nds2024Table4D.Row.wetServiceValues]).
++ */
++internal object Nds2024SprucePine {
++
++    data class Values(val fb: Int, val ft: Int, val fv: Int, val fcPerp: Int, val fc: Int, val e: Int, val eMin: Int)
++
++    fun fromMixedSouthernPine(fb: Int, ft: Int, fv: Int, fcPerp: Int, fc: Int, e: Int, eMin: Int): Values {
++        val k = Nds2024Table4B.sprucePineConversion
++        fun product(v: Int, f: Double) = BigDecimal(v).multiply(BigDecimal.valueOf(f))
++        fun floorTo(x: BigDecimal, step: Int) = x.divide(BigDecimal(step), 0, RoundingMode.FLOOR).multiply(BigDecimal(step)).toInt()
++        fun nearestTo(x: BigDecimal, step: Int) = x.divide(BigDecimal(step), 0, RoundingMode.HALF_UP).multiply(BigDecimal(step)).toInt()
++        fun bigProperty(v: Int, f: Double): Int {
++            val p = product(v, f)
++            return floorTo(p, if (p >= BigDecimal(1000)) 50 else 25)
++        }
++        return Values(
++            fb = bigProperty(fb, k.fb), ft = bigProperty(ft, k.ft),
++            fv = floorTo(product(fv, k.fv), 5), fcPerp = floorTo(product(fcPerp, k.fcPerp), 5),
++            fc = bigProperty(fc, k.fc),
++            e = nearestTo(product(e, k.eAndEMin), 100_000), eMin = nearestTo(product(eMin, k.eAndEMin), 10_000)
++        )
++    }
++
++    /** Spruce Pine for a Table 4B Mixed Southern Pine row, for example grade "No.2" and width classification "5\" - 6\" wide". */
++    fun from4B(grade: String, widthClassification: String): Values {
++        val r = Nds2024Table4B.find("MIXED SOUTHERN PINE", grade, widthClassification)
++            ?: throw CodeDataBlockedException("Table 4B prints no Mixed Southern Pine $grade $widthClassification to derive Spruce Pine from.")
++        return fromMixedSouthernPine(r.fb, r.ft, r.fv, r.fcPerp, r.fc, r.e, r.eMin)
++    }
++
++    /** Spruce Pine for a Table 4D Mixed Southern Pine (5x5 and larger) row, by printed grade. */
++    fun from4D(grade: String): Values {
++        val r = Nds2024Timbers.row(
++            Nds2024Timbers.Selection("Mixed Southern Pine", grade, Nds2024Timbers.SizeClass.FIVE_BY_FIVE_AND_LARGER)
++        )
++        return fromMixedSouthernPine(r.fb, r.ft, r.fv, r.fcPerp, r.fc, r.e, r.eMin)
++    }
++}
+diff --git a/core/solver/src/test/java/com/lz/solver/material/Nds2024DimensionLumberFactorsTest.kt b/core/solver/src/test/java/com/lz/solver/material/Nds2024DimensionLumberFactorsTest.kt
+new file mode 100644
+index 0000000..54aa8cc
+--- /dev/null
++++ b/core/solver/src/test/java/com/lz/solver/material/Nds2024DimensionLumberFactorsTest.kt
+@@ -0,0 +1,68 @@
++package com.lz.solver.material
++
++import com.lz.solver.material.Nds2024DimensionLumberFactors.GradeFamily
++import org.junit.Assert.assertEquals
++import org.junit.Assert.fail
++import org.junit.Test
++
++/** The Table 4A / 4B adjustment factors as printed on the 2024 Supplement pages. */
++class Nds2024DimensionLumberFactorsTest {
++
++    private fun blocks(block: () -> Unit) {
++        try { block() } catch (e: CodeDataBlockedException) { return }
++        fail("expected CodeDataBlockedException")
++    }
++
++    private fun f(family: GradeFamily, t: Double, w: Double) =
++        Nds2024DimensionLumberFactors.sizeFactors(family, t, w).let { listOf(it.fb, it.ft, it.fc) }
++
++    @Test
++    fun `size factors Select Structural to No 3`() {
++        val rows = listOf(  // width, Fb 2"/3" thick, Fb 4" thick, Ft, Fc
++            listOf(4.0, 1.5, 1.5, 1.5, 1.15), listOf(5.0, 1.4, 1.4, 1.4, 1.1), listOf(6.0, 1.3, 1.3, 1.3, 1.1),
++            listOf(8.0, 1.2, 1.3, 1.2, 1.05), listOf(10.0, 1.1, 1.2, 1.1, 1.0), listOf(12.0, 1.0, 1.1, 1.0, 1.0),
++            listOf(14.0, 0.9, 1.0, 0.9, 0.9), listOf(16.0, 0.9, 1.0, 0.9, 0.9)
++        )
++        for (r in rows) {
++            assertEquals(listOf(r[1], r[3], r[4]), f(GradeFamily.STRUCTURAL, 2.0, r[0]))
++            assertEquals(listOf(r[1], r[3], r[4]), f(GradeFamily.STRUCTURAL, 3.0, r[0]))
++            assertEquals(listOf(r[2], r[3], r[4]), f(GradeFamily.STRUCTURAL, 4.0, r[0]))
++        }
++        assertEquals(listOf(1.5, 1.5, 1.15), f(GradeFamily.STRUCTURAL, 2.0, 2.0))
++        assertEquals(listOf(1.5, 1.5, 1.15), f(GradeFamily.STRUCTURAL, 3.0, 3.0))
++        blocks { f(GradeFamily.STRUCTURAL, 2.0, 7.0) }
++        blocks { f(GradeFamily.STRUCTURAL, 2.0, 15.0) }
++        blocks { f(GradeFamily.STRUCTURAL, 1.5, 8.0) }
++    }
++
++    @Test
++    fun `size factors Stud Construction Standard Utility`() {
++        assertEquals(listOf(1.1, 1.1, 1.05), f(GradeFamily.STUD, 2.0, 4.0))
++        assertEquals(listOf(1.0, 1.0, 1.0), f(GradeFamily.STUD, 2.0, 5.0))
++        assertEquals(listOf(1.0, 1.0, 1.0), f(GradeFamily.STUD, 4.0, 6.0))
++        blocks { f(GradeFamily.STUD, 2.0, 8.0) }
++        assertEquals(listOf(1.0, 1.0, 1.0), f(GradeFamily.CONSTRUCTION_STANDARD, 2.0, 3.0))
++        blocks { f(GradeFamily.CONSTRUCTION_STANDARD, 2.0, 5.0) }
++        assertEquals(listOf(1.0, 1.0, 1.0), f(GradeFamily.UTILITY, 4.0, 4.0))
++        assertEquals(listOf(0.4, 0.4, 0.6), f(GradeFamily.UTILITY, 2.0, 3.0))
++        blocks { f(GradeFamily.UTILITY, 4.0, 2.0) }
++        blocks { f(GradeFamily.UTILITY, 2.0, 6.0) }
++    }
++
++    @Test
++    fun `flat use repetitive and wet service`() {
++        val thin = mapOf(4.0 to 1.1, 5.0 to 1.1, 6.0 to 1.15, 8.0 to 1.15, 10.0 to 1.2, 12.0 to 1.2, 16.0 to 1.2)
++        val thick = mapOf(4.0 to 1.0, 5.0 to 1.05, 6.0 to 1.05, 8.0 to 1.05, 10.0 to 1.1, 12.0 to 1.1)
++        for ((w, v) in thin) assertEquals(v, Nds2024DimensionLumberFactors.flatUseCfu(2.0, w), 0.0)
++        for ((w, v) in thick) assertEquals(v, Nds2024DimensionLumberFactors.flatUseCfu(4.0, w), 0.0)
++        assertEquals(1.0, Nds2024DimensionLumberFactors.flatUseCfu(3.0, 2.0), 0.0)
++        blocks { Nds2024DimensionLumberFactors.flatUseCfu(4.0, 2.0) }
++        blocks { Nds2024DimensionLumberFactors.flatUseCfu(2.0, 9.0) }
++        assertEquals(1.15, Nds2024DimensionLumberFactors.repetitiveCr(true), 0.0)
++        assertEquals(1.0, Nds2024DimensionLumberFactors.repetitiveCr(false), 0.0)
++        val a = Nds2024DimensionLumberFactors.wetService(1151.0, 751.0)
++        assertEquals(listOf(0.85, 1.0, 0.97, 0.67, 0.8, 0.9, 0.9), listOf(a.fb, a.ft, a.fv, a.fcPerp, a.fc, a.e, a.eMin))
++        val b = Nds2024DimensionLumberFactors.wetService(1150.0, 750.0)
++        assertEquals(listOf(1.0, 1.0), listOf(b.fb, b.fc))
++    }
++}
+diff --git a/core/solver/src/test/java/com/lz/solver/material/Nds2024DimensionLumberTest.kt b/core/solver/src/test/java/com/lz/solver/material/Nds2024DimensionLumberTest.kt
+new file mode 100644
+index 0000000..5135e8a
+--- /dev/null
++++ b/core/solver/src/test/java/com/lz/solver/material/Nds2024DimensionLumberTest.kt
+@@ -0,0 +1,191 @@
++package com.lz.solver.material
++
++import com.lz.solver.material.Nds2024DimensionLumber.Member
++import com.lz.solver.material.Nds2024DimensionLumber.Selection
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Test
++
++/**
++ * NDS 2024 Tables 4A and 4B resolution for any printed species. Expected values are read from the printed 2024 Supplement
++ * pages (Table 4A / 4B rows, footnotes and Adjustment Factors pages) or worked by hand, not taken from the code under test.
++ */
++class Nds2024DimensionLumberTest {
++
++    private fun blocks(block: () -> Unit): String {
++        try { block() } catch (e: CodeDataBlockedException) { return e.message ?: "" }
++        fail("expected CodeDataBlockedException"); return ""
++    }
++
++    private fun r(species: String, grade: String, t: Double, w: Double, wet: Boolean = false, flat: Boolean = false,
++                  rep: Boolean = false, opt: Boolean = false, agency: String? = null) =
++        Nds2024DimensionLumber.resolve(Selection(species, grade, agency), Member(t, w, flat, rep, opt), wet)
++
++    private fun vals(x: Nds2024DimensionLumber.Resolved) = listOf(x.fb, x.ft, x.fv, x.fcPerp, x.fc, x.e, x.eMin, x.specificGravity)
++
++    private fun cf(x: Nds2024DimensionLumber.Resolved) = listOf(x.cfFb, x.cfFt, x.cfFc)
++
++    // ---- Table 4A
++
++    @Test
++    fun `Table 4A rows for species the app does not offer`() {
++        assertEquals(listOf(1150.0, 625.0, 165.0, 525.0, 1000.0, 1_400_000.0, 510_000.0, 0.47), vals(r("Alaska Cedar", "Select Structural", 2.0, 4.0)))
++        assertEquals(listOf(1200.0, 650.0, 160.0, 615.0, 1200.0, 1_400_000.0, 510_000.0, 0.47), vals(r("BALDCYPRESS", "Select Structural", 2.0, 4.0)))
++        // printed Hem-Fir (PLIB, WWPA) and Spruce-Pine-Fir (NLGA)
++        assertEquals(listOf(1100.0, 725.0, 150.0, 405.0, 1350.0, 1_500_000.0, 550_000.0, 0.43), vals(r("Hem-Fir", "No. 1 & Btr", 2.0, 4.0)))
++        assertEquals(listOf(500.0, 300.0, 150.0, 405.0, 725.0, 1_200_000.0, 440_000.0, 0.43), vals(r("hem-fir", "No.3", 2.0, 4.0)))
++        assertEquals(listOf(250.0, 150.0, 150.0, 405.0, 850.0, 1_100_000.0, 400_000.0, 0.43), vals(r("Hem-Fir", "Utility", 2.0, 4.0)))
++        assertEquals("4A", r("Alaska Cedar", "No. 2", 2.0, 4.0).table)
++        // "(North)" and "(South)" blocks are their own species
++        assertEquals(1300.0, r("Spruce-Pine-Fir (South)", "Select Structural", 2.0, 4.0).fb, 0.0)
++        assertEquals(1300.0, r("HEM-FIR (NORTH)", "Select Structural", 2.0, 4.0).fb, 0.0)
++        assertTrue(blocks { r("Birch", "No. 2", 2.0, 4.0) }.contains("no species"))
++    }
++
++    @Test
++    fun `combined No 1 No 2 grade and No 1 and Btr`() {
++        // Spruce-Pine-Fir prints one grade "No. 1/ No. 2": 875/450/135/425/1,150/1.4M/510k
++        for (g in listOf("No. 1", "No. 2", "No. 1/ No. 2")) {
++            val x = r("Spruce-Pine-Fir", g, 2.0, 4.0)
++            assertEquals(g, listOf(875.0, 450.0, 135.0, 425.0, 1150.0, 1_400_000.0, 510_000.0, 0.42), vals(x))
++            assertEquals("No. 1/ No. 2", x.gradeUsed)
++        }
++        assertTrue(r("Spruce-Pine-Fir", "No. 1", 2.0, 4.0).notes.isNotEmpty())
++        // a block that prints No. 1 and No. 2 separately has no combined grade
++        assertEquals(850.0, r("Hem-Fir", "No. 2", 2.0, 4.0).fb, 0.0)
++        assertTrue(r("Hem-Fir", "No. 2", 2.0, 4.0).notes.isEmpty())
++        // No. 1 & Btr only where printed
++        blocks { r("Alaska Cedar", "No. 1 & Btr", 2.0, 4.0) }
++        blocks { r("Spruce-Pine-Fir", "Select", 2.0, 4.0) }
++        // Stud is printed for Spruce-Pine-Fir: 675/350/135/425/725
++        assertEquals(listOf(675.0, 350.0, 135.0, 425.0, 725.0), r("Spruce-Pine-Fir", "Stud", 2.0, 4.0).let { listOf(it.fb, it.ft, it.fv, it.fcPerp, it.fc) })
++    }
++
++    @Test
++    fun `Table 4A size cells, Stud and agency`() {
++        // Stud 8" and wider: No. 3 values (500/300/150/405/725) and No. 3 size factors (2x8: 1.2 / 1.2 / 1.05)
++        val s8 = r("Hem-Fir", "Stud", 2.0, 8.0)
++        assertEquals("No. 3", s8.gradeUsed)
++        assertEquals(listOf(500.0, 300.0, 150.0, 405.0, 725.0), listOf(s8.fb, s8.ft, s8.fv, s8.fcPerp, s8.fc))
++        assertEquals(listOf(1.2, 1.2, 1.05), cf(s8))
++        assertEquals("Stud", r("Hem-Fir", "Stud", 2.0, 6.0).gradeUsed)
++        // Construction, Standard and Utility only for 2" - 4" wide members
++        blocks { r("Hem-Fir", "Utility", 2.0, 6.0) }
++        blocks { r("Hem-Fir", "Standard", 2.0, 5.0) }
++        // agency, when given, must be printed for the block
++        r("Hem-Fir", "No. 2", 2.0, 4.0, agency = "WWPA")
++        assertTrue(blocks { r("Hem-Fir", "No. 2", 2.0, 4.0, agency = "NLGA") }.contains("PLIB"))
++        blocks { r("Hem-Fir", "No. 2", 5.0, 4.0) }       // thickness
++    }
++
++    @Test
++    fun `Table 4A factors`() {
++        val x = r("Hem-Fir", "Select Structural", 4.0, 10.0, flat = true, rep = true)
++        assertEquals(listOf(1.2, 1.1, 1.0), cf(x))          // 4" thick, 10" wide: Fb 1.2, Ft 1.1, Fc 1.0
++        assertEquals(1.1, x.cfuFb, 0.0)                      // thickness 4", width 10"
++        assertEquals(1.15, x.crFb, 0.0)
++        assertEquals(1.0, r("Hem-Fir", "Select Structural", 2.0, 10.0).crFb, 0.0)
++        assertEquals(1.0, r("Hem-Fir", "Select Structural", 2.0, 10.0).cfuFb, 0.0)
++        // wet service: the Fb test is (Fb)(CF) and the Fc test is (Fc)(CF)
++        // Alaska Cedar No. 2 2x4: Fb 800 x 1.5 = 1,200 > 1,150 -> 0.85 ; Fc 750 x 1.15 = 862.5 > 750 -> 0.8
++        val w = r("Alaska Cedar", "No. 2", 2.0, 4.0, wet = true).wetService
++        assertEquals(listOf(0.85, 1.0, 0.97, 0.67, 0.8, 0.9, 0.9), listOf(w.fb, w.ft, w.fv, w.fcPerp, w.fc, w.e, w.eMin))
++        // 2x12: 800 x 1.0 <= 1,150 -> 1.0 ; 750 x 1.0 <= 750 -> 1.0
++        val w12 = r("Alaska Cedar", "No. 2", 2.0, 12.0, wet = true).wetService
++        assertEquals(listOf(1.0, 1.0), listOf(w12.fb, w12.fc))
++        val dry = r("Alaska Cedar", "No. 2", 2.0, 4.0).wetService
++        assertEquals(listOf(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), listOf(dry.fb, dry.ft, dry.fv, dry.fcPerp, dry.fc, dry.e, dry.eMin))
++    }
++
++    // ---- Table 4B
++
++    @Test
++    fun `Table 4B width rows and grade names`() {
++        // Mixed Southern Pine, printed: 12" wide Select Structural 1400/825/175/565/1550/1.6M/580k ; No.2 750/450/... ; 10" wide No.2 800/475/175/565/1300
++        assertEquals(listOf(1400.0, 825.0, 175.0, 565.0, 1550.0, 1_600_000.0, 580_000.0, 0.51), vals(r("Mixed Southern Pine", "Select Structural", 2.0, 12.0)))
++        assertEquals(listOf(800.0, 475.0, 175.0, 565.0, 1300.0, 1_400_000.0, 510_000.0, 0.51), vals(r("MIXED SOUTHERN PINE", "No. 2", 2.0, 10.0)))
++        assertEquals(listOf(2050.0, 1200.0, 175.0, 565.0, 1800.0, 1_600_000.0, 580_000.0, 0.51), vals(r("Mixed Southern Pine", "Select Structural", 3.0, 3.0)))
++        assertEquals(listOf(1850.0, 1100.0, 175.0, 565.0, 1700.0, 1_600_000.0, 580_000.0, 0.51), vals(r("Mixed Southern Pine", "Select Structural", 2.0, 5.0)))
++        assertEquals(1850.0, r("Mixed Southern Pine", "Select Structural", 2.0, 6.0).fb, 0.0)
++        assertEquals(1750.0, r("Mixed Southern Pine", "Select Structural", 2.0, 8.0).fb, 0.0)
++        // No.3 and Stud
++        for (g in listOf("No. 3", "Stud", "No.3 and Stud")) assertEquals(g, 450.0, r("Mixed Southern Pine", g, 2.0, 12.0).fb, 0.0)
++        assertEquals("No.3 and Stud", r("Mixed Southern Pine", "Stud", 2.0, 12.0).gradeUsed)
++        // Southern Pine has Dense and Non-Dense grades; Mixed Southern Pine does not
++        assertEquals("4B", r("Southern Pine", "Dense Select Structural", 2.0, 4.0).table)
++        blocks { r("Mixed Southern Pine", "Dense Select Structural", 2.0, 4.0) }
++        blocks { r("Southern Pine", "Dense Structural 86", 2.0, 4.0) }       // no 2024 Table 4B row
++        // not printed widths
++        blocks { r("Mixed Southern Pine", "No. 2", 2.0, 7.0) }
++        blocks { r("Mixed Southern Pine", "No. 2", 2.0, 9.0) }
++        blocks { r("Mixed Southern Pine", "No. 2", 2.0, 15.0) }
++        // agency
++        r("Mixed Southern Pine", "No. 2", 2.0, 4.0, agency = "SPIB")
++        blocks { r("Mixed Southern Pine", "No. 2", 2.0, 4.0, agency = "NLGA") }
++    }
++
++    @Test
++    fun `Table 4B Construction Standard Utility`() {
++        // Mixed Southern Pine Construction (4" wide) 875/500/175/565/1600/1.3M/470k
++        assertEquals(listOf(875.0, 500.0, 175.0, 565.0, 1600.0, 1_300_000.0, 470_000.0, 0.51), vals(r("Mixed Southern Pine", "Construction", 2.0, 4.0)))
++        assertEquals(875.0, r("Mixed Southern Pine", "Construction", 2.0, 3.0).fb, 0.0)
++        blocks { r("Mixed Southern Pine", "Construction", 2.0, 6.0) }
++        blocks { r("Mixed Southern Pine", "Utility", 2.0, 8.0) }
++    }
++
++    @Test
++    fun `Table 4B size factors`() {
++        // tabulated values already include size: no CF
++        val x = r("Mixed Southern Pine", "No. 2", 2.0, 10.0)
++        assertEquals(listOf(1.0, 1.0, 1.0), cf(x))
++        // wider than 12": the 12" wide values times 0.9 on Fb, Ft and Fc
++        val w = r("Mixed Southern Pine", "No. 2", 2.0, 14.0)
++        assertEquals(750.0, w.fb, 0.0)                 // 12" wide No.2: 750/450/175/565/1250
++        assertEquals(listOf(0.9, 0.9, 0.9), cf(w))
++        assertEquals(listOf(0.9, 0.9, 0.9), cf(r("Mixed Southern Pine", "No. 2", 3.0, 16.0)))
++        // optional CF 1.1 on Fb for 4" thick 8"-12" wide lumber, only when asked
++        assertEquals(listOf(1.1, 1.0, 1.0), cf(r("Mixed Southern Pine", "No. 2", 4.0, 8.0, opt = true)))
++        assertEquals(listOf(1.0, 1.0, 1.0), cf(r("Mixed Southern Pine", "No. 2", 4.0, 8.0)))
++        blocks { r("Mixed Southern Pine", "No. 2", 2.0, 8.0, opt = true) }       // 2" thick
++        blocks { r("Mixed Southern Pine", "No. 2", 4.0, 6.0, opt = true) }       // narrower than 8"
++        blocks { r("Mixed Southern Pine", "No. 2", 4.0, 14.0, opt = true) }      // combined with 0.9 is not settled
++    }
++
++    @Test
++    fun `Table 4B wet service tests`() {
++        // No.2 2"-4" Mixed Southern Pine: Fb 1,100, Fc 1,450. (Fb)(CF) 1,100 <= 1,150 -> 1.0 ; Fc 1,450 > 750 -> 0.8
++        val a = r("Mixed Southern Pine", "No.2", 2.0, 4.0, wet = true).wetService
++        assertEquals(listOf(1.0, 0.8), listOf(a.fb, a.fc))
++        // 12" wide No.3 and Stud Fb 450, Fc 725 <= 750 -> both 1.0
++        val b = r("Mixed Southern Pine", "No.3 and Stud", 2.0, 12.0, wet = true).wetService
++        assertEquals(listOf(1.0, 1.0), listOf(b.fb, b.fc))
++        // 14" wide No.3 and Stud: the Fc test uses the tabulated Fc (725), not 725 x 0.9
++        assertEquals(1.0, r("Mixed Southern Pine", "No.3 and Stud", 2.0, 14.0, wet = true).wetService.fc, 0.0)
++        // Select Structural 2x4: Fb 2,050 > 1,150 -> 0.85
++        assertEquals(0.85, r("Mixed Southern Pine", "Select Structural", 2.0, 4.0, wet = true).wetService.fb, 0.0)
++        // the Fb test includes the optional 1.1: printed 8" wide No.3 and Stud Fb 525 x 1.1 = 577.5 <= 1,150 -> 1.0
++        assertEquals(1.0, r("Mixed Southern Pine", "No.3 and Stud", 4.0, 8.0, wet = true, opt = true).wetService.fb, 0.0)
++    }
++
++    @Test
++    fun `Spruce Pine is derived from Mixed Southern Pine`() {
++        // 2"-4" Select Structural: 1550/925/170/410/1400/1.3M/480k (hand worked), no specific gravity
++        val x = r("Spruce Pine", "Select Structural", 2.0, 4.0)
++        assertEquals(listOf(1550.0, 925.0, 170.0, 410.0, 1400.0, 1_300_000.0, 480_000.0), listOf(x.fb, x.ft, x.fv, x.fcPerp, x.fc, x.e, x.eMin))
++        assertNull(x.specificGravity)
++        assertEquals("4B", x.table)
++        assertEquals("SPRUCE PINE", x.species)
++        assertTrue(x.notes.any { it.contains("Spruce Pine") })
++        // 5"-6" wide No.1 (1300/750/175/565/1550/1.5M/550k): 1000/575/170/410/1200/1.2M/450k
++        assertEquals(listOf(1000.0, 575.0, 170.0, 410.0, 1200.0, 1_200_000.0, 450_000.0),
++            r("Spruce Pine", "No.1", 2.0, 6.0).let { listOf(it.fb, it.ft, it.fv, it.fcPerp, it.fc, it.e, it.eMin) })
++        // wet service: Fb 1,550 > 1,150 -> 0.85 ; Fc 1,400 > 750 -> 0.8 ; No.3 and Stud 2"-4" Fb 500 -> 1.0, Fc 650 -> 1.0
++        val w = r("Spruce Pine", "Select Structural", 2.0, 4.0, wet = true).wetService
++        assertEquals(listOf(0.85, 0.8), listOf(w.fb, w.fc))
++        val w2 = r("Spruce Pine", "Stud", 2.0, 4.0, wet = true).wetService
++        assertEquals(listOf(1.0, 1.0), listOf(w2.fb, w2.fc))
++        blocks { r("Spruce Pine", "Dense Select Structural", 2.0, 4.0) }
++    }
++}
+diff --git a/core/solver/src/test/java/com/lz/solver/material/Nds2024SprucePineTest.kt b/core/solver/src/test/java/com/lz/solver/material/Nds2024SprucePineTest.kt
+new file mode 100644
+index 0000000..91867a9
+--- /dev/null
++++ b/core/solver/src/test/java/com/lz/solver/material/Nds2024SprucePineTest.kt
+@@ -0,0 +1,62 @@
++package com.lz.solver.material
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.fail
++import org.junit.Test
++
++/**
++ * Spruce Pine derivation (Table 4B footnote 3, Table 4D footnote 2). Expected values are worked by hand from the printed Mixed
++ * Southern Pine rows: multiply by 0.78 / 0.78 / 0.98 / 0.73 / 0.78 / 0.82, then round as the footnote says.
++ */
++class Nds2024SprucePineTest {
++
++    private fun list(v: Nds2024SprucePine.Values) = listOf(v.fb, v.ft, v.fv, v.fcPerp, v.fc, v.e, v.eMin)
++
++    @Test
++    fun `Table 4B Mixed Southern Pine rows`() {
++        val w24 = "2\" - 4\" wide"
++        // Select Structural 2050/1200/175/565/1800/1.6M/580k:
++        //   1599.00 -> 1550 ; 936.00 -> 925 (below 1,000: multiples of 25) ; 171.50 -> 170 ; 412.45 -> 410 ; 1404.00 -> 1400 ;
++        //   1,312,000 -> 1,300,000 ; 475,600 -> 480,000
++        assertEquals(listOf(1550, 925, 170, 410, 1400, 1_300_000, 480_000), list(Nds2024SprucePine.from4B("Select Structural", w24)))
++        assertEquals(listOf(1100, 675, 170, 410, 1250, 1_200_000, 450_000), list(Nds2024SprucePine.from4B("No.1", w24)))
++        assertEquals(listOf(850, 525, 170, 410, 1100, 1_100_000, 420_000), list(Nds2024SprucePine.from4B("No.2", w24)))
++        assertEquals(listOf(500, 300, 170, 410, 650, 1_000_000, 360_000), list(Nds2024SprucePine.from4B("No.3 and Stud", w24)))
++        assertEquals(listOf(675, 375, 170, 410, 1200, 1_100_000, 390_000), list(Nds2024SprucePine.from4B("Construction", "4\" wide")))
++        assertEquals(listOf(175, 75, 170, 410, 650, 900_000, 330_000), list(Nds2024SprucePine.from4B("Utility", "4\" wide")))
++        assertEquals(listOf(1400, 850, 170, 410, 1300, 1_300_000, 480_000), list(Nds2024SprucePine.from4B("Select Structural", "5\" - 6\" wide")))
++        // No.1, 5"-6": 1014.00 -> 1000 (1,000 or greater: multiples of 50) ; 585.00 -> 575 ; 1209.00 -> 1200 ; 1,230,000 -> 1,200,000 ; 451,000 -> 450,000
++        assertEquals(listOf(1000, 575, 170, 410, 1200, 1_200_000, 450_000), list(Nds2024SprucePine.from4B("No.1", "5\" - 6\" wide")))
++    }
++
++    @Test
++    fun `rounding rules`() {
++        // 1282 x 0.78 = 999.96 is below 1,000: down to a multiple of 25 -> 975 ; 1283 x 0.78 = 1000.74: down to a multiple of 50 -> 1000
++        assertEquals(975, Nds2024SprucePine.fromMixedSouthernPine(1282, 1282, 175, 565, 1282, 1_000_000, 400_000).fb)
++        assertEquals(975, Nds2024SprucePine.fromMixedSouthernPine(1282, 1282, 175, 565, 1282, 1_000_000, 400_000).fc)
++        assertEquals(1000, Nds2024SprucePine.fromMixedSouthernPine(1283, 1283, 175, 565, 1283, 1_000_000, 400_000).ft)
++        // Fv, Fc-perp: next lower multiple of 5. 200 x 0.98 = 196 -> 195 ; 200 x 0.73 = 146 -> 145 ; 175 x 0.98 = 171.5 -> 170
++        val a = Nds2024SprucePine.fromMixedSouthernPine(1000, 1000, 200, 200, 1000, 1_000_000, 400_000)
++        assertEquals(195, a.fv)
++        assertEquals(145, a.fcPerp)
++        // E rounds to the nearest 100,000: 1,500,000 x 0.82 = 1,230,000 -> 1,200,000 ; 1,700,000 x 0.82 = 1,394,000 -> 1,400,000
++        assertEquals(1_200_000, Nds2024SprucePine.fromMixedSouthernPine(1000, 1000, 175, 565, 1000, 1_500_000, 400_000).e)
++        assertEquals(1_400_000, Nds2024SprucePine.fromMixedSouthernPine(1000, 1000, 175, 565, 1000, 1_700_000, 400_000).e)
++        // Emin rounds to the nearest 10,000, a tie upward: 250,000 x 0.82 = 205,000 -> 210,000 ; 400,000 x 0.82 = 328,000 -> 330,000
++        assertEquals(210_000, Nds2024SprucePine.fromMixedSouthernPine(1000, 1000, 175, 565, 1000, 1_000_000, 250_000).eMin)
++        assertEquals(330_000, Nds2024SprucePine.fromMixedSouthernPine(1000, 1000, 175, 565, 1000, 1_000_000, 400_000).eMin)
++    }
++
++    @Test
++    fun `Table 4D Mixed Southern Pine rows`() {
++        // Mixed Southern Pine No.1 (5x5 and larger) 1350/900/165/375/800/1.3M/470k:
++        //   1053 -> 1050 ; 702 -> 700 ; 161.70 -> 160 ; 273.75 -> 270 ; 624 -> 600 ; 1,066,000 -> 1,100,000 ; 385,400 -> 390,000
++        assertEquals(listOf(1050, 700, 160, 270, 600, 1_100_000, 390_000), list(Nds2024SprucePine.from4D("No.1")))
++    }
++
++    @Test
++    fun `rows that are not printed are blocked`() {
++        try { Nds2024SprucePine.from4B("Dense Select Structural", "2\" - 4\" wide"); fail("expected block") } catch (e: CodeDataBlockedException) { }
++        try { Nds2024SprucePine.from4D("Not A Grade"); fail("expected block") } catch (e: CodeDataBlockedException) { }
++    }
++}
