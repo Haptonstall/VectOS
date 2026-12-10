@@ -1,0 +1,592 @@
+diff --git a/core/solver/src/main/java/com/lz/solver/material/Nds2024Catalog.kt b/core/solver/src/main/java/com/lz/solver/material/Nds2024Catalog.kt
+new file mode 100644
+index 0000000..1baf8bf
+--- /dev/null
++++ b/core/solver/src/main/java/com/lz/solver/material/Nds2024Catalog.kt
+@@ -0,0 +1,318 @@
++package com.lz.solver.material
++
++import com.lz.solver.material.Nds2024DimensionLumberFactors.WetServiceFactors
++
++/**
++ * The NDS 2024 Supplement sawn-lumber catalog (Tables 4A to 4G): what the material picker can offer, what extra inputs each
++ * choice needs, and one entry point that resolves a choice to design values plus the adjustment factors, whatever table it is
++ * in. Solver-side only; the optional catalog id on the wood material model and the catalog-driven picker are separate patches.
++ * Everything delegates to the per-table resolvers ([Nds2024DimensionLumber], [Nds2024MsrMel], [Nds2024Timbers],
++ * [Nds2024Decking], [Nds2024NonNorthAmerican], [Nds2024MultiSpecies]); a choice the printed pages do not settle throws
++ * [CodeDataBlockedException] there, with the reason, and is never filled from another edition.
++ *
++ * Entries (one per picker line): Table 4A species block, Table 4B Southern Pine / Mixed Southern Pine / Spruce Pine (derived),
++ * Table 4C MSR and MEL grade designation, Table 4D timber species, Table 4E decking species, Table 4F species and country block,
++ * Table 4G stamping label. The id is "<table>|<printed name>", for example "4A|ALASKA CEDAR" or "4C|2250f-1.9E"; it is stable and
++ * is what the material model should store, together with the printed grade.
++ *
++ * [Entry.inputs] lists the extra inputs the picker must collect for the entry (a grading agency where two row sets exist, the
++ * Southern Pine surfacing for decking, the footnote 2 species for MSR/MEL, and the origin confirmation for Scots Pine from
++ * Germany); [Entry.hints] and [Hints] hold the short texts the UI can show.
++ *
++ * Member orientation, in one field: [Member.loadOnWideFace] is false for the usual edgewise bending, true for flatwise bending
++ * (the flat use factor is then applied where the Supplement prints one) and is required to be true for decking (Table 4E values
++ * apply to wide-face loading only). [Member.bendingDepthIn] is the depth in the bending plane for the Table 4D size factor
++ * (defaults to the larger nominal dimension for edgewise bending and the smaller for wide-face bending). Cr (Cr = 1.15) is the
++ * user's [Member.repetitive] input and applies to 2" to 4" thick lumber only (Tables 4A, 4B, 4C, 4F, 4G); it is already inside the
++ * Table 4E (Fb)(Cr) column and does not apply to timbers.
++ */
++internal object Nds2024Catalog {
++
++    enum class Table(val label: String) {
++        T4A("Table 4A: dimension lumber, all species except Southern Pine"),
++        T4B("Table 4B: Southern Pine dimension lumber"),
++        T4C("Table 4C: MSR and MEL dimension lumber"),
++        T4D("Table 4D: timbers, 5\" x 5\" and larger"),
++        T4E("Table 4E: decking"),
++        T4F("Table 4F: non-North American dimension lumber"),
++        T4G("Table 4G: multi-species and country grademarked lumber")
++    }
++
++    /**
++     * Extra inputs the picker must collect for an entry before it can be resolved. STAMPED_FT: Table 4C prints 1950f-1.9E,
++     * 2250f-2.0E and 2500f-2.2E twice for the same agency (PLIB), differing only in Ft, so the Ft from the grade stamp is needed.
++     */
++    enum class Input { AGENCY, SURFACING, GERMANY_ORIGIN, MSR_SPECIES, STAMPED_FT }
++
++    data class Entry(
++        val id: String,
++        val table: Table,
++        /** The printed species block, designation or stamping label. */
++        val name: String,
++        /** Table 4G: the printed mix of species and countries; Table 4C: MSR or MEL. */
++        val description: String?,
++        /** Printed grades (for Table 4C, the designation itself). */
++        val grades: List<String>,
++        /** Printed grading rules agencies (union over the entry's rows). */
++        val agencies: List<String>,
++        val inputs: Set<Input>,
++        val hints: List<String>
++    )
++
++    object Hints {
++        const val REPETITIVE = "Repetitive member (Cr = 1.15): use only for 2\" to 4\" thick members that are in contact or spaced at most 24\" on center, at least 3 in number, and joined by floor, roof or other load distributing elements (NDS 4.3.9)."
++        const val WET_SERVICE = "Wet service applies when the moisture content will exceed 19% for an extended period (wet service factors CM)."
++        const val FLATWISE = "Flatwise bending (load on the wide face) applies the printed flat use factor where the Supplement prints one."
++        const val DRY_DRESSED = "2\" to 4\" thick lumber uses the dry dressed sizes (Table 1A) whatever the moisture content at manufacture or use."
++        const val GREEN_DRESSED = "Timbers 5\" and thicker use the net green dressed sizes in capacity computations (NDS 4.1.5.3)."
++        const val OPTIONAL_SP_CF = "Southern Pine 4\" thick, 8\" to 12\" wide: Fb may be multiplied by CF = 1.1 (optional, off by default)."
++        const val SP_WIDER_THAN_12 = "Southern Pine wider than 12\": the 12\" wide values times CF = 0.9 on Fb, Ft and Fc."
++        const val NOMINAL_WIDTHS = "Only the nominal widths the tables print are available (2, 3, 4, 5, 6, 8, 10, 12, 14 and wider even widths)."
++        const val GERMANY = "Scots Pine from Germany does not include Baden-Wurttemburg and Saarland: confirm the origin."
++        const val DECKING_FACE = "Decking bending values apply to loads on the wide face only; Ft, Fv and Fc parallel are not printed for decking."
++        const val DECKING_CR = "The (Fb)(Cr) column already includes the repetitive member factor; do not apply Cr again."
++        const val DECKING_DASH = "A dash in the table (single member Fb, Fc-perp for some species) is not filled: that check is blocked."
++        const val COMBINED = "Combining species uses the lowest value of each property (see the combined-species rule)."
++        const val MSR_STAMP = "MSR/MEL: a stamped E or Ft replaces the table value (footnote 3); the Emin for a changed E must come from the grade stamp."
++        const val MSR_TWICE = "This designation is printed twice for the same agency with different Ft: enter the Ft from the grade stamp."
++        const val MSR_SPECIES = "Choose the footnote 2 species and agency from the grade stamp; they give G, Fv and Fc-perp (by E)."
++        const val SP_DECKING = "Southern Pine decking is printed surfaced dry and surfaced green; in wet service surfaced dry uses the surfaced green values (2\" thick blocks)."
++        const val TIMBER_CLASS = "Beams and Stringers vs Posts and Timbers follows from the nominal sizes (NDS 4.1.3.3 / 4.1.3.4); Southern Pine, Mixed Southern Pine and Baldcypress are printed as 5x5 and larger."
++        const val TIMBER_FLAT = "Flat use factors for timbers exist for Beams and Stringers graded Select Structural, No.1 and No.2 only; Dense grades and the 5x5-and-larger rows are blocked."
++        const val TWO_BY_FOUR = "Douglas Fir/European Larch values apply to nominal 2x4 lumber only and take no size factor."
++        const val SPRUCE_PINE = "Spruce Pine is derived from Mixed Southern Pine (rounded as printed); no specific gravity is printed, so checks that need G are blocked."
++        const val COMBINED_GRADE = "Printed as one grade, No. 1/ No. 2."
++        const val SP_NO_DENSE_STRUCTURAL = "Dense Structural 86 / 72 / 65 have no 2024 Table 4B row."
++    }
++
++    data class Member(
++        val nominalThicknessIn: Double,
++        val nominalWidthIn: Double,
++        val loadOnWideFace: Boolean = false,
++        val repetitive: Boolean = false,
++        val bendingDepthIn: Double? = null
++    )
++
++    data class Options(
++        val agency: String? = null,
++        val surfacing: Nds2024Decking.Surfacing? = null,
++        val originOutsideExcludedGermanStates: Boolean = false,
++        /** Table 4C footnote 2 species, for example "Hem-Fir" (see [msrSpeciesChoices]). */
++        val msrSpecies: String? = null,
++        val stampedE: Int? = null,
++        val stampedEmin: Int? = null,
++        val stampedFt: Int? = null,
++        val southernPine18EStampedG055: Boolean = false,
++        val applyOptionalSouthernPineSizeFactor: Boolean = false
++    )
++
++    /** Reference values in psi as printed (null where the table prints none) and the factors to multiply them by. */
++    data class Resolved(
++        val entryId: String,
++        val table: Table,
++        val species: String,
++        val gradeUsed: String,
++        val fb: Double?, val ft: Double?, val fv: Double?, val fcPerp: Double?, val fc: Double?,
++        val e: Double, val eMin: Double,
++        val specificGravity: Double?,
++        val cfFb: Double, val cfFt: Double, val cfFc: Double,
++        /** Flat use factor on Fb. */
++        val cfuFb: Double,
++        /** Flat use factor on E and Emin (Table 4D Beams and Stringers only). */
++        val cfuEAndEMin: Double,
++        val crFb: Double,
++        val wetService: WetServiceFactors,
++        val notes: List<String>
++    )
++
++    // ---- Entries ---------------------------------------------------------------------------------------------------
++
++    private fun <T> List<T>.distinctKeepOrder() = LinkedHashSet(this).toList()
++
++    private fun norm(s: String) = s.filter { !it.isWhitespace() }.lowercase()
++
++    val entries: List<Entry> by lazy { build() }
++
++    fun entry(id: String): Entry? = entries.firstOrNull { it.id == id }
++
++    fun entries(table: Table): List<Entry> = entries.filter { it.table == table }
++
++    /** The footnote 2 species a Table 4C choice can be paired with. */
++    val msrSpeciesChoices: List<String> by lazy { Nds2024Table4C.speciesRows.map { it.species }.distinctKeepOrder() }
++
++    private fun build(): List<Entry> {
++        val out = mutableListOf<Entry>()
++
++        // 4A
++        for (species in Nds2024Table4A.rows.map { it.species }.distinctKeepOrder()) {
++            val rows = Nds2024Table4A.rows.filter { it.species == species }
++            val hints = mutableListOf(Hints.DRY_DRESSED, Hints.REPETITIVE, Hints.FLATWISE, Hints.WET_SERVICE, Hints.NOMINAL_WIDTHS)
++            if (rows.any { it.grade == "No. 1/ No. 2" }) hints += Hints.COMBINED_GRADE
++            out += Entry("4A|$species", Table.T4A, species, null, rows.map { it.grade }.distinctKeepOrder(),
++                rows.flatMap { it.gradingRulesAgencies }.distinctKeepOrder(), emptySet(), hints)
++        }
++
++        // 4B (Southern Pine, Mixed Southern Pine) and Spruce Pine derived from Mixed Southern Pine
++        val bHints = listOf(Hints.DRY_DRESSED, Hints.REPETITIVE, Hints.FLATWISE, Hints.WET_SERVICE, Hints.OPTIONAL_SP_CF, Hints.SP_WIDER_THAN_12, Hints.NOMINAL_WIDTHS)
++        for (species in listOf("SOUTHERN PINE", "MIXED SOUTHERN PINE")) {
++            val rows = Nds2024Table4B.rows.filter { it.species == species }
++            val extra = if (species == "SOUTHERN PINE") listOf(Hints.SP_NO_DENSE_STRUCTURAL) else emptyList()
++            out += Entry("4B|$species", Table.T4B, species, null, rows.map { it.grade }.distinctKeepOrder(), listOf("SPIB"), emptySet(), bHints + extra)
++        }
++        out += Entry("4B|SPRUCE PINE", Table.T4B, "SPRUCE PINE", "Derived from Mixed Southern Pine (Table 4B footnote 3)",
++            Nds2024Table4B.rows.filter { it.species == "MIXED SOUTHERN PINE" }.map { it.grade }.distinctKeepOrder(), listOf("SPIB"), emptySet(),
++            bHints + Hints.SPRUCE_PINE)
++
++        // 4C
++        for (designation in Nds2024Table4C.rows.map { it.designation }.distinctKeepOrder()) {
++            val rows = Nds2024Table4C.rows.filter { it.designation == designation }
++            val inputs = mutableSetOf(Input.AGENCY, Input.MSR_SPECIES)
++            val hints = mutableListOf(Hints.MSR_SPECIES, Hints.MSR_STAMP, Hints.DRY_DRESSED, Hints.REPETITIVE, Hints.FLATWISE, Hints.WET_SERVICE)
++            if (rows.flatMap { it.gradingRulesAgencies }.let { a -> a.size != a.toSet().size }) { inputs += Input.STAMPED_FT; hints += Hints.MSR_TWICE }
++            out += Entry("4C|$designation", Table.T4C, designation, rows[0].system.name, listOf(designation),
++                rows.flatMap { it.gradingRulesAgencies }.distinctKeepOrder(), inputs, hints)
++        }
++
++        // 4D
++        for (species in Nds2024Table4D.rows.map { it.species }.distinctKeepOrder()) {
++            val rows = Nds2024Table4D.rows.filter { it.species == species }
++            val agencySets = rows.map { it.gradingRulesAgencies.toSet() }.distinct()
++            val needsAgency = rows.groupBy { it.grade to it.sizeClassification }.any { (_, g) -> g.size > 1 }
++            val hints = mutableListOf(Hints.GREEN_DRESSED, Hints.TIMBER_CLASS, Hints.TIMBER_FLAT, Hints.WET_SERVICE)
++            if (rows.any { it.wetServiceValues }) hints += "Printed as wet service values: no further wet service factor is applied."
++            out += Entry("4D|$species", Table.T4D, species, null, rows.map { it.grade }.distinctKeepOrder(),
++                rows.flatMap { it.gradingRulesAgencies }.distinctKeepOrder(), if (needsAgency || agencySets.size > 1 && needsAgency) setOf(Input.AGENCY) else emptySet(), hints)
++        }
++
++        // 4E
++        for (species in Nds2024Table4E.rows.map { it.species }.distinctKeepOrder()) {
++            val rows = Nds2024Table4E.rows.filter { it.species == species }
++            val needsAgency = rows.groupBy { Triple(it.grade, it.surfacing, it.gradingRulesAgencies.toSet()) }.keys
++                .groupBy { it.first to it.second }.any { it.value.size > 1 }
++            val inputs = mutableSetOf<Input>()
++            if (needsAgency) inputs += Input.AGENCY
++            val hints = mutableListOf(Hints.DECKING_FACE, Hints.DECKING_CR, Hints.DECKING_DASH, Hints.WET_SERVICE)
++            if (norm(species) == "southernpine") { inputs += Input.SURFACING; hints += Hints.SP_DECKING }
++            out += Entry("4E|$species", Table.T4E, species, null, rows.map { it.grade }.distinctKeepOrder(),
++                rows.flatMap { it.gradingRulesAgencies }.distinctKeepOrder(), inputs, hints)
++        }
++
++        // 4F
++        for (species in Nds2024Table4F.rows.map { it.species }.distinctKeepOrder()) {
++            val rows = Nds2024Table4F.rows.filter { it.species == species }
++            val inputs = mutableSetOf<Input>()
++            val hints = mutableListOf(Hints.DRY_DRESSED, Hints.REPETITIVE, Hints.FLATWISE, Hints.WET_SERVICE, Hints.NOMINAL_WIDTHS)
++            if (rows.any { 4 in it.footnotes }) { inputs += Input.GERMANY_ORIGIN; hints += Hints.GERMANY }
++            if (rows.any { 2 in it.footnotes }) hints += Hints.TWO_BY_FOUR
++            out += Entry("4F|$species", Table.T4F, species, null, rows.map { it.grade }.distinctKeepOrder(),
++                rows.flatMap { it.gradingRulesAgencies }.distinctKeepOrder(), inputs, hints)
++        }
++
++        // 4G
++        for (g in Nds2024Table4G.groups) for (s in g.stampings) {
++            val inputs = mutableSetOf<Input>()
++            val hints = mutableListOf(Hints.DRY_DRESSED, Hints.REPETITIVE, Hints.FLATWISE, Hints.WET_SERVICE, Hints.NOMINAL_WIDTHS, Hints.COMBINED)
++            if (5 in g.footnotes) { inputs += Input.GERMANY_ORIGIN; hints += Hints.GERMANY }
++            out += Entry("4G|${s.label}", Table.T4G, s.label, s.description, g.rows.map { it.grade }.distinctKeepOrder(), s.gradingRulesAgencies, inputs, hints)
++        }
++        return out
++    }
++
++    // ---- Resolution ------------------------------------------------------------------------------------------------
++
++    fun resolve(entryId: String, grade: String, member: Member, wetService: Boolean, options: Options = Options()): Resolved {
++        val entry = entry(entryId) ?: blocked("Unknown catalog entry \"$entryId\".")
++        if (entry.grades.none { norm(it) == norm(grade) } && !(entry.table == Table.T4B && norm(grade) in setOf("no.3", "stud")) &&
++            !(entry.table == Table.T4A && norm(grade) in setOf("no.1", "no.2") && entry.grades.any { it == "No. 1/ No. 2" })) {
++            blocked("${entry.name} has no grade \"$grade\"; offered: ${entry.grades}.")
++        }
++        return when (entry.table) {
++            Table.T4A, Table.T4B -> lumber(entry, grade, member, wetService, options)
++            Table.T4C -> msr(entry, member, wetService, options)
++            Table.T4D -> timber(entry, grade, member, wetService, options)
++            Table.T4E -> decking(entry, grade, member, wetService, options)
++            Table.T4F -> nonNorthAmerican(entry, grade, member, wetService, options)
++            Table.T4G -> multiSpecies(entry, grade, member, wetService, options)
++        }
++    }
++
++    private fun lumber(e: Entry, grade: String, m: Member, wet: Boolean, o: Options): Resolved {
++        val x = Nds2024DimensionLumber.resolve(
++            Nds2024DimensionLumber.Selection(e.name, grade, o.agency),
++            Nds2024DimensionLumber.Member(m.nominalThicknessIn, m.nominalWidthIn, m.loadOnWideFace, m.repetitive, o.applyOptionalSouthernPineSizeFactor), wet
++        )
++        return Resolved(e.id, e.table, x.species, x.gradeUsed, x.fb, x.ft, x.fv, x.fcPerp, x.fc, x.e, x.eMin, x.specificGravity,
++            x.cfFb, x.cfFt, x.cfFc, x.cfuFb, 1.0, x.crFb, x.wetService, x.notes)
++    }
++
++    private fun msr(e: Entry, m: Member, wet: Boolean, o: Options): Resolved {
++        if (m.nominalThicknessIn > 2.0) blocked("Table 4C MSR/MEL lumber is 2\" and less in thickness, not ${m.nominalThicknessIn}\".")
++        val agency = o.agency ?: blocked("Table 4C: give the grading rules agency from the grade stamp (${e.agencies}).")
++        val species = o.msrSpecies ?: blocked("Table 4C: give the footnote 2 species (G, Fv and Fc-perp depend on it).")
++        val d = Nds2024MsrMel.design(Nds2024MsrMel.Input(e.name, agency, species, o.stampedE, o.stampedEmin, o.stampedFt, o.southernPine18EStampedG055))
++        val cfu = if (m.loadOnWideFace) Nds2024MsrMel.flatUseCfu(m.nominalThicknessIn, m.nominalWidthIn) else 1.0
++        val w = if (wet) Nds2024MsrMel.wetService(d.fb, d.fc).let { WetServiceFactors(it.fb, it.ft, it.fv, it.fcPerp, it.fc, it.e, it.eMin) }
++        else Nds2024DimensionLumberFactors.noWetService
++        return Resolved(e.id, e.table, species, e.name, d.fb, d.ft, d.fv, d.fcPerp, d.fc, d.e, d.eMin, d.specificGravity,
++            1.0, 1.0, 1.0, cfu, 1.0, Nds2024MsrMel.repetitiveMemberCr(m.nominalThicknessIn, m.repetitive), w, listOf("No size factor is printed for Table 4C."))
++    }
++
++    private fun timber(e: Entry, grade: String, m: Member, wet: Boolean, o: Options): Resolved {
++        val dimClass = Nds2024Timbers.classify(m.nominalThicknessIn, m.nominalWidthIn)
++        val sizeClass = Nds2024Timbers.sizeClassFor(e.name, m.nominalThicknessIn, m.nominalWidthIn)
++        val sel = Nds2024Timbers.Selection(e.name, grade, sizeClass, o.agency)
++        val row = Nds2024Timbers.row(sel)
++        val d = Nds2024Timbers.design(sel)
++        val big = Math.max(m.nominalThicknessIn, m.nominalWidthIn)
++        val small = Math.min(m.nominalThicknessIn, m.nominalWidthIn)
++        val depth = m.bendingDepthIn ?: if (m.loadOnWideFace) small else big
++        val cf = Nds2024Timbers.sizeFactorFb(depth)
++        val notes = mutableListOf<String>()
++        var cfuFb = 1.0
++        var cfuE = 1.0
++        if (m.loadOnWideFace && dimClass == Nds2024Timbers.SizeClass.BEAMS_AND_STRINGERS) {
++            val f = Nds2024Timbers.flatUse(sel)
++            cfuFb = f.fb; cfuE = f.eAndEMin
++        }
++        if (m.repetitive) notes += "Cr does not apply to timbers."
++        val w = Nds2024Timbers.wetService(sel).let { WetServiceFactors(it.fb, it.ft, it.fv, it.fcPerp, it.fc, it.e, it.eMin) }
++        return Resolved(e.id, e.table, row.species, row.grade, d.fb, d.ft, d.fv, d.fcPerp, d.fc, d.e, d.eMin, d.specificGravity,
++            cf, 1.0, 1.0, cfuFb, cfuE, 1.0, if (wet) w else Nds2024DimensionLumberFactors.noWetService, notes)
++    }
++
++    private fun decking(e: Entry, grade: String, m: Member, wet: Boolean, o: Options): Resolved {
++        val x = Nds2024Decking.resolve(
++            Nds2024Decking.Selection(e.name, grade, o.agency, o.surfacing),
++            Nds2024Decking.Member(m.nominalThicknessIn, m.nominalWidthIn, m.loadOnWideFace, m.repetitive), wet
++        )
++        val w = x.wetService
++        val notes = mutableListOf("Cr is already inside the (Fb)(Cr) column; no Cfu applies to decking.")
++        if (x.usedSurfacedGreenForWetService) notes += "Surfaced dry Southern Pine in wet service: surfaced green values used."
++        return Resolved(e.id, e.table, x.row.species, x.row.grade, x.fb, null, null, x.fcPerp, null, x.e, x.eMin, x.specificGravity,
++            x.sizeFactorFb, 1.0, 1.0, 1.0, 1.0, 1.0, WetServiceFactors(w.fb, 1.0, 1.0, w.fcPerp, 1.0, w.e, w.eMin), notes)
++    }
++
++    private fun nonNorthAmerican(e: Entry, grade: String, m: Member, wet: Boolean, o: Options): Resolved {
++        val x = Nds2024NonNorthAmerican.resolve(
++            Nds2024NonNorthAmerican.Selection(e.name, grade, o.originOutsideExcludedGermanStates),
++            Nds2024NonNorthAmerican.Member(m.nominalThicknessIn, m.nominalWidthIn, m.loadOnWideFace, m.repetitive), wet
++        )
++        val w = x.wetService
++        val notes = if (x.studUsedNo3) listOf("Stud 8\" and wider: No. 3 grade values and size factors used.") else emptyList()
++        return Resolved(e.id, e.table, x.row.species, x.row.grade, x.fb, x.ft, x.fv, x.fcPerp, x.fc, x.e, x.eMin, x.specificGravity,
++            x.cfFb, x.cfFt, x.cfFc, x.cfuFb, 1.0, x.crFb, WetServiceFactors(w.fb, w.ft, w.fv, w.fcPerp, w.fc, w.e, w.eMin), notes)
++    }
++
++    private fun multiSpecies(e: Entry, grade: String, m: Member, wet: Boolean, o: Options): Resolved {
++        val x = Nds2024MultiSpecies.resolve(
++            Nds2024MultiSpecies.Selection(e.name, grade, o.agency, o.originOutsideExcludedGermanStates),
++            Nds2024MultiSpecies.Member(m.nominalThicknessIn, m.nominalWidthIn, m.loadOnWideFace, m.repetitive), wet
++        )
++        val w = x.wetService
++        val notes = if (x.studUsedNo3) listOf("Stud 8\" and wider: No. 3 grade values and size factors used.") else emptyList()
++        return Resolved(e.id, e.table, x.stamping.label, x.row.grade, x.fb, x.ft, x.fv, x.fcPerp, x.fc, x.e, x.eMin, x.specificGravity,
++            x.cfFb, x.cfFt, x.cfFc, x.cfuFb, 1.0, x.crFb, WetServiceFactors(w.fb, w.ft, w.fv, w.fcPerp, w.fc, w.e, w.eMin), notes)
++    }
++
++    private fun blocked(reason: String): Nothing = throw CodeDataBlockedException(reason)
++}
+diff --git a/core/solver/src/test/java/com/lz/solver/material/Nds2024CatalogTest.kt b/core/solver/src/test/java/com/lz/solver/material/Nds2024CatalogTest.kt
+new file mode 100644
+index 0000000..6145170
+--- /dev/null
++++ b/core/solver/src/test/java/com/lz/solver/material/Nds2024CatalogTest.kt
+@@ -0,0 +1,262 @@
++package com.lz.solver.material
++
++import com.lz.solver.material.Nds2024Catalog.Hints
++import com.lz.solver.material.Nds2024Catalog.Input
++import com.lz.solver.material.Nds2024Catalog.Member
++import com.lz.solver.material.Nds2024Catalog.Options
++import com.lz.solver.material.Nds2024Catalog.Table
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Test
++
++/**
++ * The NDS 2024 sawn-lumber catalog. Entry counts are the counts of the printed tables (35 Table 4A species blocks, Southern
++ * Pine, Mixed Southern Pine and derived Spruce Pine in Table 4B, 71 distinct MSR/MEL designations in Table 4C (76 printed rows,
++ * five designations printed twice), 39 timber species, 29 decking species, 18 non-North-American species and country blocks, 63
++ * grademark stampings). Values are read from the printed 2024 Supplement pages, not from the code under test.
++ */
++class Nds2024CatalogTest {
++
++    private fun blocks(block: () -> Unit): String {
++        try { block() } catch (e: CodeDataBlockedException) { return e.message ?: "" }
++        fail("expected CodeDataBlockedException"); return ""
++    }
++
++    private fun res(id: String, grade: String, t: Double, w: Double, wide: Boolean = false, rep: Boolean = false,
++                    wet: Boolean = false, o: Options = Options(), depth: Double? = null) =
++        Nds2024Catalog.resolve(id, grade, Member(t, w, wide, rep, depth), wet, o)
++
++    private fun v(x: Nds2024Catalog.Resolved) = listOf(x.fb, x.ft, x.fv, x.fcPerp, x.fc, x.e, x.eMin, x.specificGravity)
++
++    @Test
++    fun `entry counts follow the printed tables`() {
++        assertEquals(35, Nds2024Catalog.entries(Table.T4A).size)
++        assertEquals(listOf("4B|SOUTHERN PINE", "4B|MIXED SOUTHERN PINE", "4B|SPRUCE PINE"), Nds2024Catalog.entries(Table.T4B).map { it.id })
++        assertEquals(71, Nds2024Catalog.entries(Table.T4C).size)
++        assertEquals(39, Nds2024Catalog.entries(Table.T4D).size)
++        assertEquals(29, Nds2024Catalog.entries(Table.T4E).size)
++        assertEquals(18, Nds2024Catalog.entries(Table.T4F).size)
++        assertEquals(63, Nds2024Catalog.entries(Table.T4G).size)
++        assertEquals(258, Nds2024Catalog.entries.size)
++        assertEquals(Nds2024Catalog.entries.size, Nds2024Catalog.entries.map { it.id }.distinct().size)
++        for (e in Nds2024Catalog.entries) {
++            assertEquals(e, Nds2024Catalog.entry(e.id))
++            assertTrue(e.id, e.id.startsWith(e.table.name.removePrefix("T") + "|"))
++            assertTrue(e.id, e.grades.isNotEmpty())
++            assertTrue(e.id, e.hints.isNotEmpty())
++        }
++        assertNull(Nds2024Catalog.entry("4A|NOT A SPECIES"))
++        assertEquals(11, Nds2024Catalog.msrSpeciesChoices.size)
++    }
++
++    @Test
++    fun `required inputs`() {
++        fun needs(t: Table) = Nds2024Catalog.entries(t).filter { it.inputs.isNotEmpty() }
++        assertTrue(needs(Table.T4A).isEmpty())
++        assertTrue(needs(Table.T4B).isEmpty())
++        // MSR/MEL: agency and footnote 2 species always; the stamped Ft for the three designations printed twice for PLIB
++        assertTrue(Nds2024Catalog.entries(Table.T4C).all { it.inputs.containsAll(setOf(Input.AGENCY, Input.MSR_SPECIES)) })
++        assertEquals(setOf("4C|1950f-1.9E", "4C|2250f-2.0E", "4C|2500f-2.2E"),
++            Nds2024Catalog.entries(Table.T4C).filter { Input.STAMPED_FT in it.inputs }.map { it.id }.toSet())
++        // timbers: only Douglas Fir-Larch and Sitka Spruce have separate PLIB and WWPA row sets
++        assertEquals(setOf("4D|DOUGLAS FIR-LARCH, DOUGLAS FIR, WESTERN LARCH", "4D|SITKA SPRUCE"), needs(Table.T4D).map { it.id }.toSet())
++        // decking: Southern Pine needs the surfacing
++        assertEquals(listOf("4E|SOUTHERN PINE"), needs(Table.T4E).map { it.id })
++        assertEquals(setOf(Input.SURFACING), needs(Table.T4E)[0].inputs)
++        // Scots Pine from Germany (Table 4F) and the grademark groups carrying footnote 5
++        assertEquals(listOf("4F|SCOTS PINE - Germany"), needs(Table.T4F).map { it.id })
++        assertEquals(setOf(Input.GERMANY_ORIGIN), needs(Table.T4G).flatMap { it.inputs }.toSet())
++        // the stampings whose group carries the printed footnote 5 marker (18 of the 63)
++        assertEquals(18, needs(Table.T4G).size)
++        assertEquals(needs(Table.T4G).map { it.name }.toSet(),
++            Nds2024Table4G.groups.filter { 5 in it.footnotes }.flatMap { g -> g.stampings.map { it.label } }.toSet())
++        // printed observation: this stamping names Scots Pine from Germany but its group has no footnote 5 marker on page 80
++        val unmarked = Nds2024Catalog.entry("4G|Sc P (I) EST FIN GER LTH SW")!!
++        assertTrue(unmarked.description!!.contains("GERMANY"))
++        assertTrue(unmarked.inputs.isEmpty())
++    }
++
++    @Test
++    fun `hints`() {
++        assertTrue(Hints.REPETITIVE in Nds2024Catalog.entry("4A|ALASKA CEDAR")!!.hints)
++        assertTrue(Hints.COMBINED_GRADE in Nds2024Catalog.entry("4A|SPRUCE-PINE-FIR")!!.hints)
++        assertFalse(Hints.COMBINED_GRADE in Nds2024Catalog.entry("4A|ALASKA CEDAR")!!.hints)
++        assertTrue(Hints.SPRUCE_PINE in Nds2024Catalog.entry("4B|SPRUCE PINE")!!.hints)
++        assertTrue(Hints.SP_NO_DENSE_STRUCTURAL in Nds2024Catalog.entry("4B|SOUTHERN PINE")!!.hints)
++        assertTrue(Hints.OPTIONAL_SP_CF in Nds2024Catalog.entry("4B|MIXED SOUTHERN PINE")!!.hints)
++        assertTrue(Hints.MSR_SPECIES in Nds2024Catalog.entry("4C|M-24")!!.hints)
++        assertTrue(Hints.MSR_TWICE in Nds2024Catalog.entry("4C|2250f-2.0E")!!.hints)
++        assertFalse(Hints.MSR_TWICE in Nds2024Catalog.entry("4C|M-24")!!.hints)
++        assertTrue(Hints.GREEN_DRESSED in Nds2024Catalog.entry("4D|ALASKA CEDAR")!!.hints)
++        assertTrue(Hints.DECKING_FACE in Nds2024Catalog.entry("4E|REDWOOD")!!.hints)
++        assertTrue(Hints.SP_DECKING in Nds2024Catalog.entry("4E|SOUTHERN PINE")!!.hints)
++        assertTrue(Hints.GERMANY in Nds2024Catalog.entry("4F|SCOTS PINE - Germany")!!.hints)
++        assertTrue(Nds2024Catalog.entries(Table.T4F).filter { e -> Nds2024Table4F.rows.any { it.species == e.name && 2 in it.footnotes } }
++            .all { Hints.TWO_BY_FOUR in it.hints })
++        assertTrue(Hints.COMBINED in Nds2024Catalog.entry("4G|DF/DF-N")!!.hints)
++    }
++
++    @Test
++    fun `every entry can be resolved for some grade and member`() {
++        for (e in Nds2024Catalog.entries) {
++            val members = when (e.table) {
++                Table.T4D -> listOf(6.0 to 12.0, 6.0 to 8.0, 8.0 to 8.0, 5.0 to 5.0, 12.0 to 12.0, 8.0 to 16.0)
++                Table.T4E -> listOf(2.0 to 6.0, 3.0 to 6.0, 4.0 to 6.0, 4.0 to 8.0, 2.0 to 4.0, 3.0 to 8.0)
++                else -> listOf(2.0 to 4.0, 2.0 to 6.0, 4.0 to 4.0, 3.0 to 6.0)
++            }
++            val agencies = if (Input.AGENCY in e.inputs) e.agencies else listOf<String?>(null)
++            val species = if (Input.MSR_SPECIES in e.inputs) Nds2024Catalog.msrSpeciesChoices else listOf<String?>(null)
++            var ok = false
++            loop@ for (g in e.grades) for ((t, w) in members) for (a in agencies) for (s in species) {
++                try {
++                    val o = Options(
++                        agency = a, msrSpecies = s, originOutsideExcludedGermanStates = true,
++                        surfacing = if (Input.SURFACING in e.inputs) Nds2024Decking.Surfacing.SURFACED_DRY else null,
++                        stampedFt = if (Input.STAMPED_FT in e.inputs) 1000 else null
++                    )
++                    val x = Nds2024Catalog.resolve(e.id, g, Member(t, w, e.table == Table.T4E, e.table == Table.T4E), false, o)
++                    assertEquals(e.id, x.entryId)
++                    assertEquals(e.table, x.table)
++                    ok = true; break@loop
++                } catch (x: CodeDataBlockedException) { }
++            }
++            assertTrue("no grade of ${e.id} resolves for any tried member", ok)
++        }
++    }
++
++    @Test
++    fun `Tables 4A and 4B`() {
++        val a = res("4A|ALASKA CEDAR", "Select Structural", 2.0, 4.0)
++        assertEquals(listOf(1150.0, 625.0, 165.0, 525.0, 1000.0, 1_400_000.0, 510_000.0, 0.47), v(a))
++        assertEquals(listOf(1.5, 1.5, 1.15), listOf(a.cfFb, a.cfFt, a.cfFc))
++        assertEquals(Table.T4A, a.table)
++        // combined grade request on Spruce-Pine-Fir, printed 875/450/135/425/1,150
++        val s = res("4A|SPRUCE-PINE-FIR", "No. 1/ No. 2", 2.0, 4.0)
++        assertEquals(875.0, s.fb!!, 0.0)
++        assertEquals(875.0, res("4A|SPRUCE-PINE-FIR", "No. 2", 2.0, 4.0).fb!!, 0.0)
++        // Spruce Pine derived (hand worked): 1550/925/170/410/1400/1.3M/480k, no specific gravity
++        val sp = res("4B|SPRUCE PINE", "Select Structural", 2.0, 4.0)
++        assertEquals(listOf(1550.0, 925.0, 170.0, 410.0, 1400.0, 1_300_000.0, 480_000.0), listOf(sp.fb, sp.ft, sp.fv, sp.fcPerp, sp.fc, sp.e, sp.eMin))
++        assertNull(sp.specificGravity)
++        assertEquals(Nds2024Catalog.entry("4B|MIXED SOUTHERN PINE")!!.grades, Nds2024Catalog.entry("4B|SPRUCE PINE")!!.grades)
++        // Mixed Southern Pine 12" wide Select Structural, printed 1400/825/175/565/1550/1.6M/580k
++        assertEquals(1400.0, res("4B|MIXED SOUTHERN PINE", "Select Structural", 2.0, 12.0).fb!!, 0.0)
++        // option, Cr and flat use flow through
++        val x = res("4B|MIXED SOUTHERN PINE", "No.2", 4.0, 8.0, wide = true, rep = true, o = Options(applyOptionalSouthernPineSizeFactor = true))
++        assertEquals(listOf(1.1, 1.15, 1.05), listOf(x.cfFb, x.crFb, x.cfuFb))     // 4" thick, 8" wide: Cfu 1.05
++        // grade not offered by the entry
++        assertTrue(blocks { res("4A|ALASKA CEDAR", "Dense Structural 86", 2.0, 4.0) }.contains("no grade"))
++        blocks { res("4A|NOT A SPECIES", "No. 2", 2.0, 4.0) }
++    }
++
++    @Test
++    fun `Table 4C MSR and MEL`() {
++        val o = Options(agency = "NLGA", msrSpecies = "Douglas Fir-Larch (N)")
++        // 2250f-1.9E: 2,250 / 1,750 / 1,925 / 1,900,000 / 970,000 ; Douglas Fir-Larch (N), E 1.9: G 0.49, Fv 180, Fc-perp 625
++        val x = res("4C|2250f-1.9E", "2250f-1.9E", 2.0, 4.0, o = o)
++        assertEquals(listOf(2250.0, 1750.0, 180.0, 625.0, 1925.0, 1_900_000.0, 970_000.0, 0.49), v(x))
++        assertEquals(listOf(1.0, 1.0, 1.0), listOf(x.cfFb, x.cfFt, x.cfFc))
++        assertTrue(blocks { res("4C|2250f-1.9E", "2250f-1.9E", 2.0, 4.0, o = Options(msrSpecies = "Hem-Fir")) }.contains("agency"))
++        assertTrue(blocks { res("4C|2250f-1.9E", "2250f-1.9E", 2.0, 4.0, o = Options(agency = "NLGA")) }.contains("species"))
++        blocks { res("4C|2250f-1.9E", "2250f-1.9E", 4.0, 4.0, o = o) }            // 2" and less in thickness only
++        // flat use (thickness 2" column) and Cr
++        val f = res("4C|2250f-1.9E", "2250f-1.9E", 2.0, 6.0, wide = true, rep = true, o = o)
++        assertEquals(listOf(1.15, 1.15), listOf(f.cfuFb, f.crFb))
++        // wet service: Fb 2,250 > 1,150 -> 0.85, Fc 1,925 > 750 -> 0.8
++        val w = res("4C|2250f-1.9E", "2250f-1.9E", 2.0, 4.0, wet = true, o = o).wetService
++        assertEquals(listOf(0.85, 0.8), listOf(w.fb, w.fc))
++        // 2250f-2.0E is printed twice for PLIB: the stamped Ft decides
++        val dup = Options(agency = "PLIB", msrSpecies = "Douglas Fir-Larch")
++        assertTrue(blocks { res("4C|2250f-2.0E", "2250f-2.0E", 2.0, 4.0, o = dup) }.contains("grade stamp"))
++        assertEquals(1750.0, res("4C|2250f-2.0E", "2250f-2.0E", 2.0, 4.0, o = dup.copy(stampedFt = 1750)).ft!!, 0.0)
++        assertEquals(1600.0, res("4C|2250f-2.0E", "2250f-2.0E", 2.0, 4.0, o = dup.copy(stampedFt = 1600)).ft!!, 0.0)
++    }
++
++    @Test
++    fun `Table 4D timbers orientation size factor and flat use`() {
++        // Alaska Cedar (PLIB) Select Structural, Beams and Stringers: 1400/675/155/525/925/1.2M/440k/.47
++        val id = "4D|ALASKA CEDAR"
++        val a = res(id, "Select Structural", 6.0, 12.0)
++        assertEquals(listOf(1400.0, 675.0, 155.0, 525.0, 925.0, 1_200_000.0, 440_000.0, 0.47), v(a))
++        assertEquals(1.0, a.cfFb, 0.0)                                              // 12" deep: no size factor
++        // edgewise 6x16: d = 16 -> (12/16)^(1/9) = 0.96854 (hand calculation) ; bending depth override
++        assertEquals(0.96854, res(id, "Select Structural", 6.0, 16.0).cfFb, 5e-6)
++        assertEquals(1.0, res(id, "Select Structural", 6.0, 16.0, depth = 12.0).cfFb, 0.0)
++        // wide-face loading of a Beam and Stringer: d = the 6" thickness, Cfu Fb 0.86 and E 1.0 (Select Structural)
++        val flat = res(id, "Select Structural", 6.0, 16.0, wide = true)
++        assertEquals(listOf(1.0, 0.86, 1.0), listOf(flat.cfFb, flat.cfuFb, flat.cfuEAndEMin))
++        // No.1: Fb 0.74, E and Emin 0.90 ; No.2: none
++        assertEquals(listOf(0.74, 0.90), res(id, "No.1", 6.0, 16.0, wide = true).let { listOf(it.cfuFb, it.cfuEAndEMin) })
++        assertEquals(listOf(1.0, 1.0), res(id, "No.2", 6.0, 16.0, wide = true).let { listOf(it.cfuFb, it.cfuEAndEMin) })
++        // Posts and Timbers (8x8) load either face: no flat use factor
++        assertEquals(1.0, res(id, "No.1", 8.0, 8.0, wide = true).cfuFb, 0.0)
++        // wet service: Fc-perp 0.67, Fc 0.91
++        val w = res(id, "No.1", 6.0, 12.0, wet = true).wetService
++        assertEquals(listOf(1.0, 0.67, 0.91), listOf(w.fb, w.fcPerp, w.fc))
++        assertEquals(listOf(1.0, 1.0, 1.0), res(id, "No.1", 6.0, 12.0).wetService.let { listOf(it.fb, it.fcPerp, it.fc) })   // dry service
++        assertTrue(res(id, "No.1", 6.0, 12.0, rep = true).notes.any { it.contains("Cr") })
++        // agency for the two species printed per agency; Dense grades and 5x5-and-larger rows block flat use
++        val df = "4D|DOUGLAS FIR-LARCH, DOUGLAS FIR, WESTERN LARCH"
++        assertTrue(blocks { res(df, "No. 1", 6.0, 12.0) }.contains("agency"))
++        assertEquals(1350.0, res(df, "No. 1", 6.0, 12.0, o = Options(agency = "WWPA")).fb!!, 0.0)
++        blocks { res(df, "Dense No. 1", 6.0, 12.0, wide = true, o = Options(agency = "WWPA")) }
++        blocks { res("4D|SOUTHERN PINE", "No. 1", 6.0, 12.0, wide = true) }
++        // Southern Pine, 5x5 and larger, wet service values: no further factor
++        val sp = res("4D|SOUTHERN PINE", "No. 2", 6.0, 12.0, wet = true)
++        assertEquals(listOf(850.0, 550.0, 165.0, 375.0, 525.0), listOf(sp.fb, sp.ft, sp.fv, sp.fcPerp, sp.fc).map { it!! })
++        assertEquals(listOf(1.0, 1.0, 1.0), listOf(sp.wetService.fcPerp, sp.wetService.fc, sp.wetService.fb))
++        blocks { res(id, "No.1", 4.0, 12.0) }                                       // 4" thick is not timber
++    }
++
++    @Test
++    fun `Table 4E decking`() {
++        // Coast Sitka Spruce Select, 4" thick, wide face, repetitive: (Fb)(Cr) 1,450, Fc-perp 455, E 1.7M, Emin 620k, G 0.43
++        val x = res("4E|COAST SITKA SPRUCE", "Select", 4.0, 6.0, wide = true, rep = true)
++        assertEquals(1450.0, x.fb!!, 0.0)
++        assertEquals(455.0, x.fcPerp!!, 0.0)
++        assertEquals(listOf(1_700_000.0, 620_000.0, 0.43), listOf(x.e, x.eMin, x.specificGravity))
++        assertNull(x.ft); assertNull(x.fv); assertNull(x.fc)                          // not printed for decking
++        assertEquals(listOf(1.0, 1.0), listOf(x.crFb, x.cfuFb))                       // Cr is inside the column
++        assertEquals(1.10, res("4E|COAST SITKA SPRUCE", "Select", 2.0, 6.0, wide = true, rep = true).cfFb, 0.0)
++        // edgewise loading is not decking use
++        assertTrue(blocks { res("4E|COAST SITKA SPRUCE", "Select", 4.0, 6.0, wide = false, rep = true) }.contains("wide face"))
++        // dashes stay null: Balsam Fir Fc-perp
++        assertNull(res("4E|BALSAM FIR", "Select", 4.0, 6.0, wide = true, rep = true).fcPerp)
++        blocks { res("4E|BALSAM FIR", "Select", 4.0, 6.0, wide = true, rep = false) }   // no single member Fb
++        // Southern Pine: surfacing needed, wet service switches surfaced dry to the green block
++        assertTrue(blocks { res("4E|SOUTHERN PINE", "Select", 4.0, 6.0, wide = true, rep = true) }.contains("surfaced"))
++        val dry = Options(surfacing = Nds2024Decking.Surfacing.SURFACED_DRY)
++        val wet = res("4E|SOUTHERN PINE", "Select", 4.0, 6.0, wide = true, rep = true, wet = true, o = dry)
++        assertEquals(1300.0, wet.fb!!, 0.0)                                           // surfaced green Select (Fb)(Cr)
++        assertTrue(wet.notes.any { it.contains("surfaced green") })
++        // wet service factors map across: Hem-Fir (North) Select, 4" thick: Fc-perp 0.67, E and Emin 0.9, Ft/Fv/Fc none
++        val h = res("4E|HEM-FIR (NORTH)", "Select", 4.0, 6.0, wide = true, rep = true, wet = true).wetService
++        assertEquals(listOf(0.67, 0.9, 0.9), listOf(h.fcPerp, h.e, h.eMin))
++    }
++
++    @Test
++    fun `Tables 4F and 4G`() {
++        // 4F Austrian Spruce Select Structural 2x4: 1500/675/175/260/1250/1.7M/620k/.43 ; CF 1.5/1.5/1.15
++        val a = res("4F|AUSTRIAN SPRUCE - Austria & The Czech Republic", "Select Structural", 2.0, 4.0)
++        assertEquals(listOf(1500.0, 675.0, 175.0, 260.0, 1250.0, 1_700_000.0, 620_000.0, 0.43), v(a))
++        assertEquals(listOf(1.5, 1.5, 1.15), listOf(a.cfFb, a.cfFt, a.cfFc))
++        // footnote 4: Scots Pine from Germany needs the origin confirmed
++        assertTrue(blocks { res("4F|SCOTS PINE - Germany", "Select Structural", 2.0, 4.0) }.contains("Baden-Wurttemburg"))
++        res("4F|SCOTS PINE - Germany", "Select Structural", 2.0, 4.0, o = Options(originOutsideExcludedGermanStates = true))
++        // 4G DF/DF-N No. 1 & Btr (TP): 1,150/750/180/625/1,550/1.8M/660k/.49
++        val g = res("4G|DF/DF-N", "No. 1 & Btr", 2.0, 4.0)
++        assertEquals(listOf(1150.0, 750.0, 180.0, 625.0, 1550.0, 1_800_000.0, 660_000.0, 0.49), v(g))
++        assertEquals(1.5, g.cfFb, 0.0)
++        assertEquals(Table.T4G, g.table)
++        // Stud 8" wide: No. 3 values and the note
++        assertTrue(res("4G|DF/DF-N", "Stud", 2.0, 8.0).notes.isNotEmpty())
++        // Cr and flat use through the catalog
++        val f = res("4G|DF/DF-N", "No. 2", 2.0, 6.0, wide = true, rep = true)
++        assertEquals(listOf(1.15, 1.15), listOf(f.cfuFb, f.crFb))
++        // both SPF/SPF-S spellings are distinct entries with the same values
++        assertEquals(v(res("4G|SPF/SPF-S", "No. 2", 2.0, 4.0)), v(res("4G|SPF/SPF-s", "No. 2", 2.0, 4.0)))
++    }
++}
