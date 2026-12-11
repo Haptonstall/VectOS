@@ -57,6 +57,31 @@ class Nds2024GlulamTest {
     }
 
     @Test
+    fun `optional choices offered per entry`() {
+        val o = Nds2024Glulam.Option.values().toSet()
+        // basic stress classes: balanced layup for all; the Southern Pine shear and fastener G options on 24F-1.8E and 26F-1.9E; 30F width
+        for (e in Nds2024Glulam.entries(Table.T5A)) assertTrue(e.id, Nds2024Glulam.Option.BALANCED_LAYUP in e.options)
+        assertEquals(setOf(Nds2024Glulam.Option.BALANCED_LAYUP, Nds2024Glulam.Option.SOUTHERN_PINE_SHEAR_INCREASE, Nds2024Glulam.Option.SOUTHERN_PINE_FASTENER_G055),
+            Nds2024Glulam.entry("5A|24F-1.8E")!!.options)
+        assertEquals(setOf("5A|24F-1.8E", "5A|26F-1.9E"),
+            Nds2024Glulam.entries(Table.T5A).filter { Nds2024Glulam.Option.SOUTHERN_PINE_SHEAR_INCREASE in it.options }.map { it.id }.toSet())
+        assertEquals(setOf(Nds2024Glulam.Option.BALANCED_LAYUP), Nds2024Glulam.entry("5A|16F-1.3E")!!.options)
+        assertTrue(Nds2024Glulam.Option.MANUFACTURER_QUALIFIED_WIDER_THAN_6_IN in Nds2024Glulam.entry("5A|30F-2.1E")!!.options)
+        assertFalse(Nds2024Glulam.Option.MANUFACTURER_QUALIFIED_WIDER_THAN_6_IN in Nds2024Glulam.entry("5A|28F-2.1E")!!.options)
+        // expanded: the 30F combinations carry the width option, nothing else
+        for (e in Nds2024Glulam.entries(Table.T5A_EXPANDED)) {
+            val is30F = e.name.startsWith("30F")
+            assertEquals(e.id, if (is30F) setOf(Nds2024Glulam.Option.MANUFACTURER_QUALIFIED_WIDER_THAN_6_IN) else emptySet<Nds2024Glulam.Option>(), e.options)
+        }
+        for (t in listOf(Table.T5B, Table.T5C, Table.T5D)) for (e in Nds2024Glulam.entries(t)) assertTrue(e.id, e.options.isEmpty())
+        // the offered options are exactly the ones that resolve; the others block
+        val sp = Options(southernPine = true)
+        bend("5A|24F-1.8E", o = sp.copy(southernPineShearIncrease = true))
+        blocks { bend("5A|16F-1.3E", o = sp.copy(southernPineShearIncrease = true)) }
+        assertTrue(o.size == 4)
+    }
+
+    @Test
     fun `every entry resolves for a suitable member`() {
         for (e in Nds2024Glulam.entries) {
             val o = Options(southernPine = false, wane = Wane.NONE, swSpecies = emptySet(), manufacturerQualifiedWiderThan6In = true)

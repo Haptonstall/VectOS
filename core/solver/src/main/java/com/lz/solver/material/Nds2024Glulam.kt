@@ -71,6 +71,18 @@ internal object Nds2024Glulam {
         SW_SPECIES
     }
 
+    /** Optional choices an entry offers (what the picker can show as switches); required choices are in [Entry.inputs]. */
+    enum class Option {
+        /** Fbx- equal to Fbx+ ([Options.balancedLayup]): the basic Table 5A stress classes. */
+        BALANCED_LAYUP,
+        /** Southern Pine Fvx 300 and Fvy 260 ([Options.southernPineShearIncrease]): the marked basic stress classes. */
+        SOUTHERN_PINE_SHEAR_INCREASE,
+        /** Southern Pine fastener specific gravity 0.55 ([Options.southernPineFastenerG055]): the marked basic stress classes. */
+        SOUTHERN_PINE_FASTENER_G055,
+        /** 30F wider than 6" nominal ([Options.manufacturerQualifiedWiderThan6In]): needed above 5-1/8" wide, otherwise the entry blocks. */
+        MANUFACTURER_QUALIFIED_WIDER_THAN_6_IN
+    }
+
     data class Entry(
         val id: String,
         val table: Table,
@@ -80,7 +92,8 @@ internal object Nds2024Glulam {
         /** True for rows that are Southern Pine by their printed name or species codes; null where the user must say. */
         val southernPine: Boolean?,
         val inputs: Set<Input>,
-        val hints: List<String>
+        val hints: List<String>,
+        val options: Set<Option> = emptySet()
     )
 
     object Hints {
@@ -215,7 +228,11 @@ internal object Nds2024Glulam {
             if (has(c.markers, "label", 7)) hints += Hints.AVAILABILITY
             if (has(c.markers, "label", 8)) hints += Hints.THIRTY_F_WIDTH
             if (has(c.markers, "ex", 9)) hints += Hints.OVER_15_LAMINATIONS
-            out += Entry("5A|${c.name}", Table.T5A, c.name, "Stress class", true, if (c.southernPineSuffix) true else null, inputs, hints)
+            val options = mutableSetOf(Option.BALANCED_LAYUP)
+            if (has(c.markers, "fvx", 3)) options += Option.SOUTHERN_PINE_SHEAR_INCREASE
+            if (has(c.markers, "g", 10)) options += Option.SOUTHERN_PINE_FASTENER_G055
+            if (has(c.markers, "label", 8)) options += Option.MANUFACTURER_QUALIFIED_WIDER_THAN_6_IN
+            out += Entry("5A|${c.name}", Table.T5A, c.name, "Stress class", true, if (c.southernPineSuffix) true else null, inputs, hints, options)
         }
         for (c in Nds2024Table5A.combinations) {
             val header = Nds2024Table5A.expandedStressClasses.first { it.name == c.printedUnder }
@@ -226,7 +243,8 @@ internal object Nds2024Glulam {
             if (has(header.markers, "fbxPos", 5) || has(header.markers, "label", 5)) hints += Hints.AVAILABILITY
             if (has(header.markers, "fbxPos", 6)) hints += Hints.THIRTY_F_WIDTH
             if (has(c.markers, "ex", 7)) hints += Hints.OVER_15_LAMINATIONS
-            out += Entry("5AX|${combinationName(c)}", Table.T5A_EXPANDED, combinationName(c), "Combination of stress class ${c.printedUnder}", true, sp, inputs, hints)
+            val options = if (has(header.markers, "fbxPos", 6)) setOf(Option.MANUFACTURER_QUALIFIED_WIDER_THAN_6_IN) else emptySet()
+            out += Entry("5AX|${combinationName(c)}", Table.T5A_EXPANDED, combinationName(c), "Combination of stress class ${c.printedUnder}", true, sp, inputs, hints, options)
         }
         for (r in Nds2024Table5B.rows) {
             val inputs = mutableSetOf<Input>()
