@@ -2,7 +2,7 @@ package com.lz.solver.material
 
 /**
  * The adjustment factors printed on the NDS 2024 Supplement "Table 4A Adjustment Factors" and "Table 4B Adjustment Factors"
- * pages (the Table 4F and 4G pages print the same factors; those resolvers carry their own copies for now). Pure tables:
+ * pages; the Table 4F and 4G pages print the same factors and those resolvers use this object too. Pure tables:
  * nothing here looks at species or grade rows. A width or thickness the tables do not print blocks with
  * [CodeDataBlockedException]; nothing is interpolated or rounded to a neighbouring width.
  *

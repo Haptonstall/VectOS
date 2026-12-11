@@ -90,78 +90,28 @@ internal object Nds2024NonNorthAmerican {
         if (!ok) blocked("Table 4F prints ${r.species} ${r.grade} for ${r.sizeClassification}, not for a ${m.nominalWidthIn}\" wide member.")
     }
 
-    /** Index into the printed width rows 2/3/4, 5, 6, 8, 10, 12, 14 and wider; other widths are not printed. */
-    private fun widthRow(w: Double): Int = when {
-        w == 2.0 || w == 3.0 || w == 4.0 -> 0
-        w == 5.0 -> 1
-        w == 6.0 -> 2
-        w == 8.0 -> 3
-        w == 10.0 -> 4
-        w == 12.0 -> 5
-        w >= 14.0 && w % 2.0 == 0.0 -> 6
-        else -> blocked("Table 4F prints size factors for nominal widths of 2\", 3\", 4\", 5\", 6\", 8\", 10\", 12\" and 14\" and wider, not $w\".")
+    private fun familyOf(grade: String): Nds2024DimensionLumberFactors.GradeFamily = when (norm(grade)) {
+        "selectstructural", "no.1", "no.2", "no.3" -> Nds2024DimensionLumberFactors.GradeFamily.STRUCTURAL
+        "stud" -> Nds2024DimensionLumberFactors.GradeFamily.STUD
+        "construction", "standard" -> Nds2024DimensionLumberFactors.GradeFamily.CONSTRUCTION_STANDARD
+        "utility" -> Nds2024DimensionLumberFactors.GradeFamily.UTILITY
+        else -> blocked("No Table 4F size factor for grade \"$grade\".")
     }
 
-    private val selFbThin = doubleArrayOf(1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 0.9)      // Fb, 2" and 3" thick
-    private val selFb4 = doubleArrayOf(1.5, 1.4, 1.3, 1.3, 1.2, 1.1, 1.0)         // Fb, 4" thick
-    private val selFt = doubleArrayOf(1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 0.9)
-    private val selFc = doubleArrayOf(1.15, 1.1, 1.1, 1.05, 1.0, 1.0, 0.9)
+    /** Printed size factors (Fb, Ft, Fc) for the grade row actually used: the shared Table 4A / 4F / 4G factor table. */
+    private fun sizeFactors(grade: String, m: Member): Triple<Double, Double, Double> =
+        Nds2024DimensionLumberFactors.sizeFactors(familyOf(grade), m.nominalThicknessIn, m.nominalWidthIn).let { Triple(it.fb, it.ft, it.fc) }
 
-    private fun cfThicknessCheck(t: Double) {
-        if (t != 2.0 && t != 3.0 && t != 4.0) blocked("Table 4F is for 2\", 3\" and 4\" thick lumber, not $t\".")
-    }
-
-    /** Printed size factors (Fb, Ft, Fc) for the grade row actually used. */
-    private fun sizeFactors(grade: String, m: Member): Triple<Double, Double, Double> {
-        cfThicknessCheck(m.nominalThicknessIn)
-        val thin = m.nominalThicknessIn < 4.0
-        val w = m.nominalWidthIn
-        return when (norm(grade)) {
-            "selectstructural", "no.1", "no.2", "no.3" -> {
-                val i = widthRow(w)
-                Triple(if (thin) selFbThin[i] else selFb4[i], selFt[i], selFc[i])
-            }
-            "stud" -> when (widthRow(w)) {
-                0 -> Triple(1.1, 1.1, 1.05)
-                1, 2 -> Triple(1.0, 1.0, 1.0)
-                else -> blocked("Stud 8\" and wider takes the No. 3 grade values and size factors.")
-            }
-            "construction", "standard" -> {
-                if (widthRow(w) != 0) blocked("Construction and Standard are printed for 2\", 3\" and 4\" widths.")
-                Triple(1.0, 1.0, 1.0)
-            }
-            "utility" -> when (w) {
-                4.0 -> Triple(1.0, 1.0, 1.0)
-                2.0, 3.0 ->
-                    if (thin) Triple(0.4, 0.4, 0.6)
-                    else blocked("Table 4F prints no Fb size factor for 4\" thick Utility 2\" and 3\" wide.")
-                else -> blocked("Utility is printed for 2\", 3\" and 4\" widths.")
-            }
-            else -> blocked("No Table 4F size factor for grade \"$grade\".")
-        }
-    }
-
-    /** Printed flat use factor for Fb: thickness 2" and 3" or 4" column by width. */
-    fun flatUseCfu(nominalThicknessIn: Double, nominalWidthIn: Double): Double {
-        cfThicknessCheck(nominalThicknessIn)
-        val thin = nominalThicknessIn < 4.0
-        return when {
-            nominalWidthIn == 2.0 || nominalWidthIn == 3.0 ->
-                if (thin) 1.0 else blocked("Table 4F prints no flat use factor for 4\" thick, 2\" or 3\" wide lumber.")
-            nominalWidthIn == 4.0 -> if (thin) 1.1 else 1.0
-            nominalWidthIn == 5.0 -> if (thin) 1.1 else 1.05
-            nominalWidthIn == 6.0 || nominalWidthIn == 8.0 -> if (thin) 1.15 else 1.05
-            nominalWidthIn >= 10.0 && nominalWidthIn % 2.0 == 0.0 -> if (thin) 1.2 else 1.1
-            else -> blocked("Table 4F prints flat use factors for nominal widths of 2\", 3\", 4\", 5\", 6\", 8\" and 10\" and wider, not $nominalWidthIn\".")
-        }
-    }
+    /** Printed flat use factor for Fb: thickness 2" and 3" or 4" column by width (shared table). */
+    fun flatUseCfu(nominalThicknessIn: Double, nominalWidthIn: Double): Double =
+        Nds2024DimensionLumberFactors.flatUseCfu(nominalThicknessIn, nominalWidthIn)
 
     fun resolve(sel: Selection, member: Member, wetService: Boolean): Resolved {
         val first = rowFor(sel.species, sel.grade)
         if (4 in first.footnotes && !sel.originOutsideExcludedGermanStates) {
             blocked("Table 4F footnote 4: ${first.species} does not include Baden-Wurttemburg and Saarland; confirm the lumber is from elsewhere.")
         }
-        cfThicknessCheck(member.nominalThicknessIn)
+        Nds2024DimensionLumberFactors.checkThickness(member.nominalThicknessIn)
         val twoByFourOnly = 2 in first.footnotes
         if (twoByFourOnly && !(member.nominalThicknessIn == 2.0 && member.nominalWidthIn == 4.0)) {
             blocked("Table 4F footnote 2: ${first.species} values apply to 2x4 dimension lumber only.")
@@ -173,11 +123,11 @@ internal object Nds2024NonNorthAmerican {
 
         val (cfFb, cfFt, cfFc) = if (twoByFourOnly) Triple(1.0, 1.0, 1.0) else sizeFactors(row.grade, member)
         val cfu = if (member.flatwise) flatUseCfu(member.nominalThicknessIn, member.nominalWidthIn) else 1.0
-        val cr = if (member.repetitive) 1.15 else 1.0
-        val cm = if (!wetService) WetServiceFactors(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0) else WetServiceFactors(
-            fb = if (row.fb * cfFb <= 1150.0) 1.0 else 0.85, ft = 1.0, fv = 0.97, fcPerp = 0.67,
-            fc = if (row.fc * cfFc <= 750.0) 1.0 else 0.8, e = 0.9, eMin = 0.9
-        )
+        val cr = Nds2024DimensionLumberFactors.repetitiveCr(member.repetitive)
+        val cm = if (!wetService) WetServiceFactors(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        else Nds2024DimensionLumberFactors.wetService(row.fb * cfFb, row.fc * cfFc).let {
+            WetServiceFactors(it.fb, it.ft, it.fv, it.fcPerp, it.fc, it.e, it.eMin)
+        }
         return Resolved(
             row = row, fb = row.fb.toDouble(), ft = row.ft.toDouble(), fv = row.fv.toDouble(), fcPerp = row.fcPerp.toDouble(),
             fc = row.fc.toDouble(), e = row.e.toDouble(), eMin = row.eMin.toDouble(), specificGravity = row.specificGravity,
