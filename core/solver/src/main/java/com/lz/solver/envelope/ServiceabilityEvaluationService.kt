@@ -65,11 +65,20 @@ object ServiceabilityEvaluationService {
                 var basis: String? = null
                 val actualDeflection: Length
                 if (criterion.loadCategory == null) {
-                    val total = findMaxServiceDeflection(analysisResult, span.id, serviceCombinations)
+                    val creepFactor = criterion.creepDeadFactor
+                    val total = if (creepFactor != null) findMaxCreepDeflection(analysisResult, span.id, creepFactor, criterion.codeReference)
+                    else findMaxServiceDeflection(analysisResult, span.id, serviceCombinations)
                     actualDeflection = total.deflection
                     basis = total.basis
                 } else {
-                    actualDeflection = findMaxDeflectionForCategory(analysisResult, criterion.loadCategory!!, span.id).deflection
+                    val raw = findMaxDeflectionForCategory(analysisResult, criterion.loadCategory!!, span.id).deflection
+                    if (criterion.loadScale != 1.0) {
+                        actualDeflection = Length(raw.inInches * criterion.loadScale)
+                        basis = "Unfactored ${criterion.loadCategory!!.label} deflection x ${criterion.loadScale} " +
+                            "(${criterion.codeReference ?: "per the criterion"})."
+                    } else {
+                        actualDeflection = raw
+                    }
                 }
                 val allowableDeflectionInches = if (criterion.spanDenominator > 0) spanLengthInches / criterion.spanDenominator else 0.0
 
@@ -97,10 +106,7 @@ object ServiceabilityEvaluationService {
         spanId: UUID,
         service: ServiceabilityCombinations.Result
     ): ServiceTotal {
-        val byCategory: Map<LoadCategory, List<StationDemand>> = result.categoryResults.mapNotNull { (name, r) ->
-            val cat = LoadCategory.values().firstOrNull { it.name == name } ?: return@mapNotNull null
-            cat to r.spanResults.flatMap { it.stationDemands }.filter { it.spanId == spanId }
-        }.toMap()
+        val byCategory = stationsByCategory(result, spanId)
         if (byCategory.isEmpty()) {
             val fallback = findMaxDeflectionForGoverningCombination(result, spanId)
             return ServiceTotal(
@@ -120,6 +126,50 @@ object ServiceabilityEvaluationService {
             }
         }
         return ServiceTotal(best.inches, "Governing service combination: $bestName. ${service.basis}")
+    }
+
+    private fun stationsByCategory(result: AnalysisResult, spanId: UUID): Map<LoadCategory, List<StationDemand>> =
+        result.categoryResults.mapNotNull { (name, r) ->
+            val cat = LoadCategory.values().firstOrNull { it.name == name } ?: return@mapNotNull null
+            cat to r.spanResults.flatMap { it.stationDemands }.filter { it.spanId == spanId }
+        }.toMap()
+
+    /**
+     * Creep-based "Total Load": k x (dead load deflection) + the larger of the live and roof live load deflections, station by
+     * station. With k = 0.5 or 1.0 this is the IBC Table 1604.3 footnote d reading (the D + L limit applies to the creep component
+     * of the long-term dead load deflection plus the short-term live load deflection: snow, wind and the immediate dead load
+     * deflection itself are not part of this column). With k = Kcr it is NDS 3.5.2: delta T = Kcr x delta LT + delta ST with the dead
+     * load as the long-term component and live load as the short-term component.
+     */
+    private fun findMaxCreepDeflection(result: AnalysisResult, spanId: UUID, k: Double, codeReference: String?): ServiceTotal {
+        val nds = codeReference?.startsWith("NDS") == true
+        val byCategory = stationsByCategory(result, spanId)
+        if (byCategory.isEmpty()) {
+            val fallback = findMaxDeflectionForGoverningCombination(result, spanId)
+            return ServiceTotal(
+                fallback.deflection,
+                "ASSUMED: no unfactored category results were available, so the deflection under the governing " +
+                    "strength combination is shown instead of the creep-based combination."
+            )
+        }
+        val stationCount = byCategory.values.maxOf { it.size }
+        var best = 0.0
+        var bestName = "$k D"
+        for (i in 0 until stationCount) {
+            val dead = byCategory[LoadCategory.DEAD]?.getOrNull(i)?.deflection?.inInches ?: 0.0
+            for (cat in listOf(LoadCategory.LIVE, LoadCategory.ROOF_LIVE)) {
+                val d = k * dead + (byCategory[cat]?.getOrNull(i)?.deflection?.inInches ?: 0.0)
+                if (abs(d) > abs(best)) { best = d; bestName = "$k D + ${cat.shortLabel}" }
+            }
+        }
+        val text = if (nds) {
+            "NDS 3.5.2 total deflection: Kcr x dead load deflection + live load deflection (Kcr = $k); governing: $bestName. " +
+                "The dead load is taken as the long-term component and the live load as the short-term component."
+        } else {
+            "IBC Table 1604.3 footnote d: creep component ($k x immediate dead load deflection) plus the live load deflection " +
+                "(L or Lr); governing: $bestName. The immediate dead load deflection itself, snow and wind are not part of this column."
+        }
+        return ServiceTotal(best.inches, text)
     }
 
     private fun findMaxDeflectionForGoverningCombination(

@@ -1,0 +1,536 @@
+diff --git a/core/model/src/main/java/com/lz/model/regulatory/codes/IbcDeflectionLimits.kt b/core/model/src/main/java/com/lz/model/regulatory/codes/IbcDeflectionLimits.kt
+new file mode 100644
+index 0000000..0553ff5
+--- /dev/null
++++ b/core/model/src/main/java/com/lz/model/regulatory/codes/IbcDeflectionLimits.kt
+@@ -0,0 +1,220 @@
++package com.lz.model.regulatory.codes
++
++import com.lz.model.regulatory.LoadCategory
++
++/**
++ * IBC Table 1604.3 "Deflection limits" (2015, 2018, 2021 and 2024) as span criteria, with the footnotes that change what is
++ * compared against the limit. The table values are the same in the four editions (checked against the 2015, 2021 and 2024
++ * printings; the 2018 numbers were not seen directly and are taken as unchanged); the editions differ in the column headings and
++ * the footnotes below.
++ *
++ * Columns: L (or Lr, 2018 on) | S or W | D + L (D + (L or Lr)). Rows (limit denominators, l = span):
++ *
++ *   Roof members supporting plaster or stucco ceiling         360 | 360 | 240
++ *   Roof members supporting nonplaster ceiling                240 | 240 | 180
++ *   Roof members not supporting ceiling                       180 | 180 | 120
++ *   Floor members                                             360 |  -  | 240
++ *   Exterior walls, plaster or stucco finishes                 -  | 360 |  -
++ *   Exterior walls, other brittle finishes                     -  | 240 |  -
++ *   Exterior walls, flexible finishes                          -  | 120 |  -
++ *   Interior partitions, plaster or stucco finishes           360 |  -  |  -   (horizontal partition load, IBC 1607)
++ *   Interior partitions, other brittle finishes               240 |  -  |  -
++ *   Interior partitions, flexible finishes                    120 |  -  |  -
++ *   Farm buildings                                             -  |  -  | 180
++ *   Greenhouses                                                -  |  -  | 120
++ *
++ * Footnotes used here:
++ *  - i: l is the span between supports; for a cantilever l is twice the cantilever length (done in the evaluation service).
++ *  - f: wind may be taken as 0.42 times the component and cladding loads for deflection (all four editions); from 2021 the wind
++ *    deflection may instead be calculated directly with the 10-year mean recurrence interval wind speed (the loads then entered are
++ *    the 10-year loads, so no scale is applied).
++ *  - j (2024): snow may be taken as 0.7 times the design snow load for the S column.
++ *  - d: the D + L limit applies only to the creep component of the long-term dead load deflection plus the short-term live load
++ *    deflection. For wood members dry at installation and used dry (per the NDS) the creep component may be estimated as the immediate
++ *    dead load deflection of 0.5D; for other moisture conditions (and CLT, wood structural panels) as that of D. The 0.5D estimate is
++ *    an alternative to, not combined with, the NDS 3.5.2 long-term deflection.
++ *
++ * Defaults keep the existing, conservative behaviour: wind and snow as entered, and the "Total Load" check on the immediate service
++ * combinations (full dead load deflection). Each code-permitted reduction is an explicit option.
++ *
++ * Text of the code was read from search excerpts of the ICC pages (the pages themselves block automated access) and confirmed by
++ * the user; roof, floor, farm and greenhouse rows also appear in two older printings.
++ */
++object IbcDeflectionLimits {
++
++    enum class Edition(val label: String, val year: Int, val liveColumn: String, val snowWindColumn: String) {
++        IBC_2015("IBC 2015", 2015, "L", "S or W"),
++        IBC_2018("IBC 2018", 2018, "L or Lr", "S or W"),
++        IBC_2021("IBC 2021", 2021, "L or Lr", "S or W"),
++        IBC_2024("IBC 2024", 2024, "L or Lr", "S or W")
++    }
++
++    enum class Construction(val label: String, val shortLabel: String) {
++        ROOF_PLASTER("Roof, supporting plaster or stucco ceiling", "Roof (plaster)"),
++        ROOF_NONPLASTER("Roof, supporting nonplaster ceiling", "Roof (ceiling)"),
++        ROOF_NO_CEILING("Roof, not supporting a ceiling", "Roof (no ceiling)"),
++        FLOOR("Floor members", "Floor"),
++        EXTERIOR_WALL_PLASTER("Exterior wall, plaster or stucco finish", "Ext wall (plaster)"),
++        EXTERIOR_WALL_BRITTLE("Exterior wall, other brittle finish", "Ext wall (brittle)"),
++        EXTERIOR_WALL_FLEXIBLE("Exterior wall, flexible finish", "Ext wall (flexible)"),
++        PARTITION_PLASTER("Interior partition, plaster or stucco finish", "Partition (plaster)"),
++        PARTITION_BRITTLE("Interior partition, other brittle finish", "Partition (brittle)"),
++        PARTITION_FLEXIBLE("Interior partition, flexible finish", "Partition (flexible)"),
++        FARM_BUILDING("Farm building", "Farm building"),
++        GREENHOUSE("Greenhouse", "Greenhouse")
++    }
++
++    /** Limit denominators for one row; null where the table has a dash. */
++    data class Row(val live: Int?, val snowOrWind: Int?, val deadPlusLive: Int?)
++
++    enum class WindBasis(val label: String, val scale: Double) {
++        AS_ENTERED("As entered", 1.0),
++        COMPONENT_AND_CLADDING_0_42("0.42 x C&C (fn f)", 0.42),
++        TEN_YEAR_MRI("10-year wind, as entered (fn f)", 1.0)
++    }
++
++    enum class CreepBasis(val label: String, val factor: Double?) {
++        IMMEDIATE_SERVICE_COMBINATIONS("Immediate D + L (conservative)", null),
++        DRY_WOOD_0_5D("Creep 0.5D (dry wood, dry use)", 0.5),
++        OTHER_1_0D("Creep 1.0D (other conditions)", 1.0)
++    }
++
++    /** NDS 3.5.2 time dependent deformation factor Kcr. */
++    enum class NdsKcr(val label: String, val factor: Double) {
++        DRY_SEASONED("Kcr 1.5: seasoned lumber, glulam, I-joists, SCL, dry service", 1.5),
++        WET_OR_UNSEASONED("Kcr 2.0: wet service, unseasoned lumber, wood structural panels, CLT", 2.0)
++    }
++
++    data class Options(
++        val wind: WindBasis = WindBasis.AS_ENTERED,
++        /** 2024 footnote j: snow as 0.7 times the design snow load. */
++        val snowAt0_7: Boolean = false,
++        val creep: CreepBasis = CreepBasis.IMMEDIATE_SERVICE_COMBINATIONS,
++        /** Adds an NDS 3.5.2 long-term check, Kcr x (dead load deflection) + (live load deflection), against the row's D + L limit (the NDS gives no limit). */
++        val longTerm: NdsKcr? = null
++    )
++
++    private val rows = mapOf(
++        Construction.ROOF_PLASTER to Row(360, 360, 240),
++        Construction.ROOF_NONPLASTER to Row(240, 240, 180),
++        Construction.ROOF_NO_CEILING to Row(180, 180, 120),
++        Construction.FLOOR to Row(360, null, 240),
++        Construction.EXTERIOR_WALL_PLASTER to Row(null, 360, null),
++        Construction.EXTERIOR_WALL_BRITTLE to Row(null, 240, null),
++        Construction.EXTERIOR_WALL_FLEXIBLE to Row(null, 120, null),
++        Construction.PARTITION_PLASTER to Row(360, null, null),
++        Construction.PARTITION_BRITTLE to Row(240, null, null),
++        Construction.PARTITION_FLEXIBLE to Row(120, null, null),
++        Construction.FARM_BUILDING to Row(null, null, 180),
++        Construction.GREENHOUSE to Row(null, null, 120)
++    )
++
++    fun row(c: Construction): Row = rows.getValue(c)
++
++    private fun isRoof(c: Construction) = c == Construction.ROOF_PLASTER || c == Construction.ROOF_NONPLASTER || c == Construction.ROOF_NO_CEILING
++
++    private fun isWall(c: Construction) = c == Construction.EXTERIOR_WALL_PLASTER || c == Construction.EXTERIOR_WALL_BRITTLE || c == Construction.EXTERIOR_WALL_FLEXIBLE
++
++    fun availableWindBases(edition: Edition): List<WindBasis> =
++        if (edition == Edition.IBC_2021 || edition == Edition.IBC_2024) WindBasis.values().toList()
++        else listOf(WindBasis.AS_ENTERED, WindBasis.COMPONENT_AND_CLADDING_0_42)
++
++    fun snowFactorAvailable(edition: Edition): Boolean = edition == Edition.IBC_2024
++
++    /** Whether the row has a wind check, a snow check, a D + L check. */
++    fun hasWind(c: Construction): Boolean = row(c).snowOrWind != null && (isRoof(c) || isWall(c))
++
++    fun hasSnow(c: Construction): Boolean = row(c).snowOrWind != null && isRoof(c)
++
++    fun hasTotal(c: Construction): Boolean = row(c).deadPlusLive != null
++
++    /** Drops options the edition does not have (a 10-year wind basis before 2021, the 0.7 snow factor before 2024). */
++    fun sanitize(edition: Edition, options: Options): Options = options.copy(
++        wind = if (options.wind in availableWindBases(edition)) options.wind else WindBasis.AS_ENTERED,
++        snowAt0_7 = options.snowAt0_7 && snowFactorAvailable(edition)
++    )
++
++    fun criteria(edition: Edition, construction: Construction, options: Options = Options()): List<ServiceabilityCriterion> {
++        require(options.wind in availableWindBases(edition)) { "${options.wind.label} is not available in ${edition.label}." }
++        require(!options.snowAt0_7 || snowFactorAvailable(edition)) { "The 0.7 snow factor (footnote j) is in the 2024 IBC only." }
++        val row = row(construction)
++        val ref = "${edition.label} Table 1604.3, ${construction.label}"
++        val out = mutableListOf<ServiceabilityCriterion>()
++
++        row.live?.let { d ->
++            val roof = isRoof(construction)
++            out += ServiceabilityCriterion(
++                limitType = ServiceabilityLimitType.LIVE_LOAD_DEFLECTION,
++                name = if (roof) "Roof Live Load" else "Live Load",
++                loadCategory = if (roof) LoadCategory.ROOF_LIVE else LoadCategory.LIVE,
++                spanDenominator = d.toDouble(),
++                description = "L/$d ${if (roof) "roof live" else "live"} load (${edition.liveColumn} column) — ${construction.shortLabel}",
++                codeReference = ref
++            )
++        }
++        row.snowOrWind?.let { d ->
++            if (hasSnow(construction)) {
++                val scale = if (options.snowAt0_7) 0.7 else 1.0
++                out += ServiceabilityCriterion(
++                    limitType = ServiceabilityLimitType.LIVE_LOAD_DEFLECTION,
++                    name = "Snow Load",
++                    loadCategory = LoadCategory.SNOW,
++                    spanDenominator = d.toDouble(),
++                    description = "L/$d snow load (${edition.snowWindColumn} column)${if (options.snowAt0_7) ", 0.7 S (footnote j)" else ""} — ${construction.shortLabel}",
++                    loadScale = scale,
++                    codeReference = ref
++                )
++            }
++            if (hasWind(construction)) {
++                out += ServiceabilityCriterion(
++                    limitType = ServiceabilityLimitType.LIVE_LOAD_DEFLECTION,
++                    name = "Wind Load",
++                    loadCategory = LoadCategory.WIND,
++                    spanDenominator = d.toDouble(),
++                    description = "L/$d wind load (${edition.snowWindColumn} column), ${options.wind.label} — ${construction.shortLabel}",
++                    loadScale = options.wind.scale,
++                    codeReference = ref
++                )
++            }
++        }
++        row.deadPlusLive?.let { d ->
++            val k = options.creep.factor
++            out += ServiceabilityCriterion(
++                limitType = ServiceabilityLimitType.TOTAL_LOAD_DEFLECTION,
++                name = if (k == null) "Total Load" else "Total Load (creep component)",
++                loadCategory = null,
++                spanDenominator = d.toDouble(),
++                description = if (k == null) "L/$d total load (D + L column) — ${construction.shortLabel}"
++                else "L/$d D + L, creep component ${k}D + live (footnote d) — ${construction.shortLabel}",
++                creepDeadFactor = k,
++                codeReference = ref
++            )
++            options.longTerm?.let { kcr ->
++                out += ServiceabilityCriterion(
++                    limitType = ServiceabilityLimitType.TOTAL_LOAD_DEFLECTION,
++                    name = "Long-Term Deflection (NDS 3.5.2)",
++                    loadCategory = null,
++                    spanDenominator = d.toDouble(),
++                    description = "L/$d with Kcr = ${kcr.factor}: Kcr x dead load + live load (NDS 3.5.2; the NDS gives no limit, the D + L limit is used) — ${construction.shortLabel}",
++                    creepDeadFactor = kcr.factor,
++                    codeReference = "NDS 3.5.2; $ref"
++                )
++            }
++        }
++        return out
++    }
++
++    data class Selection(val edition: Edition, val construction: Construction, val options: Options)
++
++    /** The selection that generated [criteria], or null when they are not exactly a generated set. */
++    fun recognize(criteria: List<ServiceabilityCriterion>): Selection? {
++        if (criteria.isEmpty() || criteria.first().codeReference?.contains("Table 1604.3") != true) return null
++        for (e in Edition.values()) for (c in Construction.values()) for (w in WindBasis.values()) for (s in listOf(false, true))
++            for (cr in CreepBasis.values()) for (lt in listOf<NdsKcr?>(null) + NdsKcr.values().toList()) {
++                val o = Options(w, s, cr, lt)
++                if (o != sanitize(e, o)) continue
++                if (criteria(e, c, o) == criteria) return Selection(e, c, o)
++            }
++        return null
++    }
++}
+diff --git a/core/model/src/main/java/com/lz/model/regulatory/codes/ServiceabilityCriterion.kt b/core/model/src/main/java/com/lz/model/regulatory/codes/ServiceabilityCriterion.kt
+index 67f25b4..79ec353 100644
+--- a/core/model/src/main/java/com/lz/model/regulatory/codes/ServiceabilityCriterion.kt
++++ b/core/model/src/main/java/com/lz/model/regulatory/codes/ServiceabilityCriterion.kt
+@@ -25,5 +25,18 @@ data class ServiceabilityCriterion(
+     val name: String,
+     val loadCategory: LoadCategory?,
+     val spanDenominator: Double,
+-    val description: String
++    val description: String,
++    /**
++     * Multiplies the deflection of a single-category check ([loadCategory] set): IBC Table 1604.3 footnote f lets the wind load be
++     * taken as 0.42 times the component and cladding loads, and (2024) footnote j lets snow be taken as 0.7 times the design snow.
++     */
++    val loadScale: Double = 1.0,
++    /**
++     * Set on a combined ("Total Load", [loadCategory] null) check to evaluate k x (dead load deflection) + (live or roof live load
++     * deflection, whichever is larger) instead of the worst unfactored service combination. k is the creep component of IBC
++     * Table 1604.3 footnote d (0.5 for dry wood in dry use, 1.0 otherwise) or the NDS 3.5.2 creep factor Kcr (1.5 or 2.0).
++     */
++    val creepDeadFactor: Double? = null,
++    /** The code clause this limit comes from, when it was generated from a code table. */
++    val codeReference: String? = null
+ )
+\ No newline at end of file
+diff --git a/core/solver/src/main/java/com/lz/solver/envelope/ServiceabilityEvaluationService.kt b/core/solver/src/main/java/com/lz/solver/envelope/ServiceabilityEvaluationService.kt
+index 690b32c..ce8a52a 100644
+--- a/core/solver/src/main/java/com/lz/solver/envelope/ServiceabilityEvaluationService.kt
++++ b/core/solver/src/main/java/com/lz/solver/envelope/ServiceabilityEvaluationService.kt
+@@ -65,11 +65,20 @@ object ServiceabilityEvaluationService {
+                 var basis: String? = null
+                 val actualDeflection: Length
+                 if (criterion.loadCategory == null) {
+-                    val total = findMaxServiceDeflection(analysisResult, span.id, serviceCombinations)
++                    val creepFactor = criterion.creepDeadFactor
++                    val total = if (creepFactor != null) findMaxCreepDeflection(analysisResult, span.id, creepFactor, criterion.codeReference)
++                    else findMaxServiceDeflection(analysisResult, span.id, serviceCombinations)
+                     actualDeflection = total.deflection
+                     basis = total.basis
+                 } else {
+-                    actualDeflection = findMaxDeflectionForCategory(analysisResult, criterion.loadCategory!!, span.id).deflection
++                    val raw = findMaxDeflectionForCategory(analysisResult, criterion.loadCategory!!, span.id).deflection
++                    if (criterion.loadScale != 1.0) {
++                        actualDeflection = Length(raw.inInches * criterion.loadScale)
++                        basis = "Unfactored ${criterion.loadCategory!!.label} deflection x ${criterion.loadScale} " +
++                            "(${criterion.codeReference ?: "per the criterion"})."
++                    } else {
++                        actualDeflection = raw
++                    }
+                 }
+                 val allowableDeflectionInches = if (criterion.spanDenominator > 0) spanLengthInches / criterion.spanDenominator else 0.0
+ 
+@@ -97,10 +106,7 @@ object ServiceabilityEvaluationService {
+         spanId: UUID,
+         service: ServiceabilityCombinations.Result
+     ): ServiceTotal {
+-        val byCategory: Map<LoadCategory, List<StationDemand>> = result.categoryResults.mapNotNull { (name, r) ->
+-            val cat = LoadCategory.values().firstOrNull { it.name == name } ?: return@mapNotNull null
+-            cat to r.spanResults.flatMap { it.stationDemands }.filter { it.spanId == spanId }
+-        }.toMap()
++        val byCategory = stationsByCategory(result, spanId)
+         if (byCategory.isEmpty()) {
+             val fallback = findMaxDeflectionForGoverningCombination(result, spanId)
+             return ServiceTotal(
+@@ -122,6 +128,50 @@ object ServiceabilityEvaluationService {
+         return ServiceTotal(best.inches, "Governing service combination: $bestName. ${service.basis}")
+     }
+ 
++    private fun stationsByCategory(result: AnalysisResult, spanId: UUID): Map<LoadCategory, List<StationDemand>> =
++        result.categoryResults.mapNotNull { (name, r) ->
++            val cat = LoadCategory.values().firstOrNull { it.name == name } ?: return@mapNotNull null
++            cat to r.spanResults.flatMap { it.stationDemands }.filter { it.spanId == spanId }
++        }.toMap()
++
++    /**
++     * Creep-based "Total Load": k x (dead load deflection) + the larger of the live and roof live load deflections, station by
++     * station. With k = 0.5 or 1.0 this is the IBC Table 1604.3 footnote d reading (the D + L limit applies to the creep component
++     * of the long-term dead load deflection plus the short-term live load deflection: snow, wind and the immediate dead load
++     * deflection itself are not part of this column). With k = Kcr it is NDS 3.5.2: delta T = Kcr x delta LT + delta ST with the dead
++     * load as the long-term component and live load as the short-term component.
++     */
++    private fun findMaxCreepDeflection(result: AnalysisResult, spanId: UUID, k: Double, codeReference: String?): ServiceTotal {
++        val nds = codeReference?.startsWith("NDS") == true
++        val byCategory = stationsByCategory(result, spanId)
++        if (byCategory.isEmpty()) {
++            val fallback = findMaxDeflectionForGoverningCombination(result, spanId)
++            return ServiceTotal(
++                fallback.deflection,
++                "ASSUMED: no unfactored category results were available, so the deflection under the governing " +
++                    "strength combination is shown instead of the creep-based combination."
++            )
++        }
++        val stationCount = byCategory.values.maxOf { it.size }
++        var best = 0.0
++        var bestName = "$k D"
++        for (i in 0 until stationCount) {
++            val dead = byCategory[LoadCategory.DEAD]?.getOrNull(i)?.deflection?.inInches ?: 0.0
++            for (cat in listOf(LoadCategory.LIVE, LoadCategory.ROOF_LIVE)) {
++                val d = k * dead + (byCategory[cat]?.getOrNull(i)?.deflection?.inInches ?: 0.0)
++                if (abs(d) > abs(best)) { best = d; bestName = "$k D + ${cat.shortLabel}" }
++            }
++        }
++        val text = if (nds) {
++            "NDS 3.5.2 total deflection: Kcr x dead load deflection + live load deflection (Kcr = $k); governing: $bestName. " +
++                "The dead load is taken as the long-term component and the live load as the short-term component."
++        } else {
++            "IBC Table 1604.3 footnote d: creep component ($k x immediate dead load deflection) plus the live load deflection " +
++                "(L or Lr); governing: $bestName. The immediate dead load deflection itself, snow and wind are not part of this column."
++        }
++        return ServiceTotal(best.inches, text)
++    }
++
+     private fun findMaxDeflectionForGoverningCombination(
+         result: AnalysisResult,
+         spanId: UUID
+diff --git a/core/solver/src/test/java/com/lz/solver/envelope/ServiceabilityIbcCriteriaTest.kt b/core/solver/src/test/java/com/lz/solver/envelope/ServiceabilityIbcCriteriaTest.kt
+new file mode 100644
+index 0000000..1a54fcf
+--- /dev/null
++++ b/core/solver/src/test/java/com/lz/solver/envelope/ServiceabilityIbcCriteriaTest.kt
+@@ -0,0 +1,189 @@
++package com.lz.solver.envelope
++
++import com.lz.model.regulatory.LoadCategory
++import com.lz.model.regulatory.LoadCombination
++import com.lz.model.regulatory.codes.BuildingCode
++import com.lz.model.regulatory.codes.IbcDeflectionLimits
++import com.lz.model.regulatory.codes.IbcDeflectionLimits.Construction
++import com.lz.model.regulatory.codes.IbcDeflectionLimits.CreepBasis
++import com.lz.model.regulatory.codes.IbcDeflectionLimits.Edition
++import com.lz.model.regulatory.codes.IbcDeflectionLimits.NdsKcr
++import com.lz.model.regulatory.codes.IbcDeflectionLimits.Options
++import com.lz.model.regulatory.codes.IbcDeflectionLimits.WindBasis
++import com.lz.model.regulatory.codes.ServiceabilityCriterion
++import com.lz.model.regulatory.loads.CombinationType
++import com.lz.model.regulatory.loads.ServiceabilityCombinations
++import com.lz.model.structural.DesignMethodology
++import com.lz.model.structural.Load
++import com.lz.model.structural.LoadCase
++import com.lz.model.structural.NodeBoundaryCondition
++import com.lz.model.structural.SpanGeometry
++import com.lz.model.structural.StructuralMember
++import com.lz.model.structural.StructuralNode
++import com.lz.model.units.Area
++import com.lz.model.units.ElasticModulus
++import com.lz.model.units.ForcePerLength
++import com.lz.model.units.MomentOfInertia
++import com.lz.model.units.inInches
++import com.lz.model.units.inches
++import com.lz.solver.analysis.AnalysisConfig
++import com.lz.solver.analysis.MemberAnalysisSolver
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.util.UUID
++
++/**
++ * The IBC Table 1604.3 criteria through the evaluation service. Simple span L = 100 in, E = 1,000,000 psi, I = 100 in^4, uniform
++ * loads in lb/in: delta = 5 w L^4 / (384 E I) = 0.0130208333 in per lb/in. D = 10 -> 0.130208333; L = 20 -> 0.260416667;
++ * S = 15 -> 0.1953125; W = 100 -> 1.302083333.
++ */
++class ServiceabilityIbcCriteriaTest {
++
++    private val perLbIn = 5.0 * 1e8 / (384.0 * 1_000_000.0 * 100.0)
++
++    private fun member(): StructuralMember {
++        val nodes = listOf(NodeBoundaryCondition.pinned(), NodeBoundaryCondition.roller())
++            .map { StructuralNode(id = UUID.randomUUID(), boundaryCondition = it) }
++        val span = SpanGeometry(id = UUID.randomUUID(), length = 100.0.inches, startNodeId = nodes[0].id, endNodeId = nodes[1].id)
++        return StructuralMember(nodes = nodes, spans = listOf(span))
++    }
++
++    private fun solve(m: StructuralMember, loads: Map<LoadCategory, Double>): com.lz.solver.analysis.AnalysisResult {
++        val cases = loads.map { (cat, w) ->
++            LoadCase(cat.name, cat.label, listOf<Load>(
++                Load.UniformDistributedLoad(ForcePerLength(w), m.spans[0].id, 0.0.inches, 100.0.inches, category = cat)))
++        }
++        val strength = LoadCombination(
++            id = "s", name = "1.2D + 1.6L", methodology = DesignMethodology.LRFD, type = CombinationType.STRENGTH,
++            equationText = "", factors = mapOf(LoadCategory.DEAD to 1.2, LoadCategory.LIVE to 1.6), codeReference = "test"
++        )
++        return MemberAnalysisSolver.solve(
++            AnalysisConfig(
++                member = m, loadCases = cases, combinations = listOf(strength),
++                modulusOfElasticity = ElasticModulus(1_000_000.0), momentOfInertiaX = MomentOfInertia(100.0),
++                crossSectionalArea = Area(10.0)
++            )
++        )
++    }
++
++    private fun evaluate(m: StructuralMember, r: com.lz.solver.analysis.AnalysisResult, criteria: List<ServiceabilityCriterion>, setId: String? = "ASCE_7_16_ASD") =
++        ServiceabilityEvaluationService.evaluate(
++            m, r, BuildingCode(id = "t", shortName = "t", longName = "t"), mapOf(m.spans[0].id to criteria),
++            ServiceabilityCombinations.forCombinationSet(setId)
++        )
++
++    private fun near(expected: Double, actual: Double, what: String) = assertEquals(what, expected, actual, 1e-6)
++
++    private fun defl(res: List<com.lz.model.structural.ServiceabilityResult>, name: String) = Math.abs(res.first { it.criterion.name == name }.actualDeflection.inInches)
++
++    @Test
++    fun `a snow governed roof fails the S column even though the total check passes`() {
++        // roof members supporting nonplaster ceiling: S limit L/240 = 0.416667, D + L limit L/180 = 0.555556
++        // D = 2 -> 0.0260417 ; S = 33 -> 0.4296875 : S alone is over its limit, D + S = 0.4557292 is under the total limit
++        val m = member()
++        val r = solve(m, mapOf(LoadCategory.DEAD to 2.0, LoadCategory.SNOW to 33.0))
++        val res = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2021, Construction.ROOF_NONPLASTER))
++        val snow = res.first { it.criterion.name == "Snow Load" }
++        near(0.4296875, Math.abs(snow.actualDeflection.inInches), "S alone")
++        near(100.0 / 240.0, snow.allowableDeflection.inInches, "L/240")
++        assertTrue(snow.utilization > 1.0)
++        near(0.4296875 / (100.0 / 240.0), snow.utilization, "S utilization")
++        val total = res.first { it.criterion.name == "Total Load" }
++        near(0.0260416667 + 0.4296875, Math.abs(total.actualDeflection.inInches), "D + S in the combination check")
++        assertTrue(total.utilization < 1.0)
++        near(33.0 * perLbIn, defl(res, "Snow Load"), "check")
++    }
++
++    @Test
++    fun `snow at 0_7 only in 2024 and wind bases`() {
++        val m = member()
++        val r = solve(m, mapOf(LoadCategory.SNOW to 15.0, LoadCategory.WIND to 100.0))
++        val plain = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER))
++        near(0.1953125, defl(plain, "Snow Load"), "S as entered")
++        assertNull(plain.first { it.criterion.name == "Snow Load" }.basis)
++        val s07 = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER, Options(snowAt0_7 = true)))
++        near(0.7 * 0.1953125, defl(s07, "Snow Load"), "0.7 S")
++        assertTrue(s07.first { it.criterion.name == "Snow Load" }.basis!!.contains("0.7"))
++        near(0.13671875 / (100.0 / 240.0), s07.first { it.criterion.name == "Snow Load" }.utilization, "utilization")
++        // wind: as entered, 0.42 C&C, and the 10-year basis (as entered)
++        near(1.302083333, defl(plain, "Wind Load"), "W as entered")
++        val cc = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2021, Construction.ROOF_NONPLASTER, Options(wind = WindBasis.COMPONENT_AND_CLADDING_0_42)))
++        near(0.42 * 1.302083333, defl(cc, "Wind Load"), "0.42 W")
++        near(0.546875 / (100.0 / 240.0), cc.first { it.criterion.name == "Wind Load" }.utilization, "utilization")
++        val ten = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER, Options(wind = WindBasis.TEN_YEAR_MRI)))
++        near(1.302083333, defl(ten, "Wind Load"), "10-year wind as entered")
++        // no loads of that category: zero, not the governing envelope
++        val none = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0)), IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER))
++        near(0.0, defl(none, "Wind Load"), "no wind")
++    }
++
++    @Test
++    fun `exterior wall is a wind only check`() {
++        val m = member()
++        val r = solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.WIND to 20.0))
++        for ((c, d) in listOf(Construction.EXTERIOR_WALL_PLASTER to 360.0, Construction.EXTERIOR_WALL_BRITTLE to 240.0, Construction.EXTERIOR_WALL_FLEXIBLE to 120.0)) {
++            val res = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2018, c))
++            assertEquals(1, res.size)
++            near(20.0 * perLbIn, defl(res, "Wind Load"), "W")
++            near(100.0 / d, res[0].allowableDeflection.inInches, "L/${d.toInt()}")
++        }
++    }
++
++    @Test
++    fun `creep component total per IBC footnote d`() {
++        val m = member()
++        val r = solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.LIVE to 20.0, LoadCategory.SNOW to 15.0))
++        // D = 0.130208333, L = 0.260416667: 0.5D + L = 0.325520833 ; 1.0D + L = 0.390625 ; snow is not in the D + L column
++        val half = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(creep = CreepBasis.DRY_WOOD_0_5D)))
++        val t = half.first { it.criterion.name == "Total Load (creep component)" }
++        near(0.325520833, Math.abs(t.actualDeflection.inInches), "0.5D + L")
++        near(100.0 / 240.0, t.allowableDeflection.inInches, "L/240")
++        assertTrue(t.basis!!, t.basis!!.contains("footnote d") && t.basis!!.contains("0.5 D + LL"))
++        val one = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(creep = CreepBasis.OTHER_1_0D)))
++        near(0.390625, defl(one, "Total Load (creep component)"), "1.0D + L")
++        // the default stays the immediate service combinations (worst of D + L and D + 0.75L + 0.75S here is D + 0.75L + 0.75S)
++        val imm = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR))
++        near(0.130208333 + 0.75 * 0.260416667 + 0.75 * 0.1953125, defl(imm, "Total Load"), "immediate")
++        assertTrue(imm.first { it.criterion.name == "Total Load" }.basis!!.contains("Governing service combination"))
++        // roof live load: 0.5D + Lr, and the larger of L and Lr governs
++        val rr = solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.LIVE to 20.0, LoadCategory.ROOF_LIVE to 30.0))
++        val roof = evaluate(m, rr, IbcDeflectionLimits.criteria(Edition.IBC_2015, Construction.ROOF_NONPLASTER, Options(creep = CreepBasis.DRY_WOOD_0_5D)))
++        val tr = roof.first { it.criterion.name == "Total Load (creep component)" }
++        near(0.5 * 0.130208333 + 30.0 * perLbIn, Math.abs(tr.actualDeflection.inInches), "0.5D + Lr")
++        assertTrue(tr.basis!!, tr.basis!!.contains("RLL"))
++        // dead load only: the creep component alone
++        val dOnly = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0)), IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(creep = CreepBasis.DRY_WOOD_0_5D)))
++        near(0.5 * 0.130208333, defl(dOnly, "Total Load (creep component)"), "creep of D alone")
++    }
++
++    @Test
++    fun `NDS 3_5_2 long-term deflection`() {
++        val m = member()
++        val r = solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.LIVE to 20.0))
++        // Kcr x D + L: 1.5 x 0.130208333 + 0.260416667 = 0.455729167 ; 2.0 x 0.130208333 + 0.260416667 = 0.520833333
++        val dry = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(longTerm = NdsKcr.DRY_SEASONED)))
++        near(0.455729167, defl(dry, "Long-Term Deflection (NDS 3.5.2)"), "1.5D + L")
++        assertTrue(dry.first { it.criterion.name == "Long-Term Deflection (NDS 3.5.2)" }.basis!!.contains("NDS 3.5.2"))
++        val wet = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(longTerm = NdsKcr.WET_OR_UNSEASONED)))
++        near(0.520833333, defl(wet, "Long-Term Deflection (NDS 3.5.2)"), "2.0D + L")
++        // both lines are present together with the code check
++        assertEquals(listOf("Live Load", "Total Load", "Long-Term Deflection (NDS 3.5.2)"), dry.map { it.criterion.name })
++    }
++
++    @Test
++    fun `cantilever doubling still applies to the generated criteria`() {
++        val nodes = listOf(NodeBoundaryCondition.fixed(), NodeBoundaryCondition.free())
++            .map { StructuralNode(id = UUID.randomUUID(), boundaryCondition = it) }
++        val span = SpanGeometry(id = UUID.randomUUID(), length = 100.0.inches, startNodeId = nodes[0].id, endNodeId = nodes[1].id)
++        val m = StructuralMember(nodes = nodes, spans = listOf(span))
++        val cases = listOf(LoadCase("L", "Live", listOf<Load>(Load.UniformDistributedLoad(ForcePerLength(5.0), span.id, 0.0.inches, 100.0.inches, category = LoadCategory.LIVE))))
++        val strength = LoadCombination(id = "s", name = "1.6L", methodology = DesignMethodology.LRFD, type = CombinationType.STRENGTH,
++            equationText = "", factors = mapOf(LoadCategory.LIVE to 1.6), codeReference = "test")
++        val r = MemberAnalysisSolver.solve(AnalysisConfig(member = m, loadCases = cases, combinations = listOf(strength),
++            modulusOfElasticity = ElasticModulus(1_000_000.0), momentOfInertiaX = MomentOfInertia(100.0), crossSectionalArea = Area(10.0)))
++        val res = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR))
++        near(200.0 / 360.0, res.first { it.criterion.name == "Live Load" }.allowableDeflection.inInches, "2 x cantilever length / 360")
++    }
++}
