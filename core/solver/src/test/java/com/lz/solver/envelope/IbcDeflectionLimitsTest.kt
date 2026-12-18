@@ -22,7 +22,7 @@ import org.junit.Test
  * editions (limit denominators l/x; columns L or Lr | S or W | D + L), not read back from the object under test.
  *
  * Expected checks per row (category, limit type, denominator):
- *  - roofs: roof live (L), snow (S), wind (W), total (D + L)
+ *  - roofs: roof live (Lr), live (L, which may also be applied to a roof member), snow (S), wind (W), total (D + L)
  *  - floor: live, total
  *  - exterior walls: wind only
  *  - interior partitions: live only (horizontal partition load carried on the live category)
@@ -35,14 +35,14 @@ class IbcDeflectionLimitsTest {
     private val live = ServiceabilityLimitType.LIVE_LOAD_DEFLECTION
     private val total = ServiceabilityLimitType.TOTAL_LOAD_DEFLECTION
 
-    /** The table, hand-typed, in the order the checks are listed: live, snow, wind, total. */
+    /** The table, hand-typed, in the order the checks are listed: roof live, live, snow, wind, total. */
     private val table: Map<Construction, List<Exp>> = mapOf(
         Construction.ROOF_PLASTER to listOf(
-            Exp(live, LoadCategory.ROOF_LIVE, 360), Exp(live, LoadCategory.SNOW, 360), Exp(live, LoadCategory.WIND, 360), Exp(total, null, 240)),
+            Exp(live, LoadCategory.ROOF_LIVE, 360), Exp(live, LoadCategory.LIVE, 360), Exp(live, LoadCategory.SNOW, 360), Exp(live, LoadCategory.WIND, 360), Exp(total, null, 240)),
         Construction.ROOF_NONPLASTER to listOf(
-            Exp(live, LoadCategory.ROOF_LIVE, 240), Exp(live, LoadCategory.SNOW, 240), Exp(live, LoadCategory.WIND, 240), Exp(total, null, 180)),
+            Exp(live, LoadCategory.ROOF_LIVE, 240), Exp(live, LoadCategory.LIVE, 240), Exp(live, LoadCategory.SNOW, 240), Exp(live, LoadCategory.WIND, 240), Exp(total, null, 180)),
         Construction.ROOF_NO_CEILING to listOf(
-            Exp(live, LoadCategory.ROOF_LIVE, 180), Exp(live, LoadCategory.SNOW, 180), Exp(live, LoadCategory.WIND, 180), Exp(total, null, 120)),
+            Exp(live, LoadCategory.ROOF_LIVE, 180), Exp(live, LoadCategory.LIVE, 180), Exp(live, LoadCategory.SNOW, 180), Exp(live, LoadCategory.WIND, 180), Exp(total, null, 120)),
         Construction.FLOOR to listOf(
             Exp(live, LoadCategory.LIVE, 360), Exp(total, null, 240)),
         Construction.EXTERIOR_WALL_PLASTER to listOf(Exp(live, LoadCategory.WIND, 360)),
@@ -121,6 +121,40 @@ class IbcDeflectionLimitsTest {
             assertEquals(c.label + " snow", c in roofs, IbcDeflectionLimits.hasSnow(c))
             assertEquals(c.label + " total", c in withTotal, IbcDeflectionLimits.hasTotal(c))
         }
+    }
+
+    @Test
+    fun roofsCheckBothRoofLiveAndLiveWithTheSameLimit() {
+        for ((c, d) in listOf(Construction.ROOF_PLASTER to 360.0, Construction.ROOF_NONPLASTER to 240.0, Construction.ROOF_NO_CEILING to 180.0)) {
+            val list = IbcDeflectionLimits.criteria(Edition.IBC_2018, c)
+            assertEquals(c.label, d, byCategory(list, LoadCategory.ROOF_LIVE).spanDenominator, 0.0)
+            assertEquals(c.label, d, byCategory(list, LoadCategory.LIVE).spanDenominator, 0.0)
+            assertEquals("Live Load", byCategory(list, LoadCategory.LIVE).name)
+        }
+        // floors and partitions have only the live check
+        assertEquals(0, IbcDeflectionLimits.criteria(Edition.IBC_2018, Construction.FLOOR).count { it.loadCategory == LoadCategory.ROOF_LIVE })
+        assertEquals(0, IbcDeflectionLimits.criteria(Edition.IBC_2018, Construction.PARTITION_BRITTLE).count { it.loadCategory == LoadCategory.ROOF_LIVE })
+    }
+
+    @Test
+    fun sustainedFractionIsCarriedOnTheLongTermLineOnly() {
+        val o = Options(longTerm = NdsKcr.DRY_SEASONED, sustainedLiveFraction = 0.3)
+        val list = IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, o)
+        assertEquals(0.3, list.single { it.name == "Long-Term Deflection (NDS 3.5.2)" }.sustainedLiveFraction, 0.0)
+        assertTrue(list.single { it.name == "Long-Term Deflection (NDS 3.5.2)" }.description.contains("0.3 L"))
+        for (k in list.filter { it.name != "Long-Term Deflection (NDS 3.5.2)" }) assertEquals(0.0, k.sustainedLiveFraction, 0.0)
+        // default: all of the live load is short-term
+        assertEquals(0.0, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(longTerm = NdsKcr.DRY_SEASONED))
+            .single { it.name == "Long-Term Deflection (NDS 3.5.2)" }.sustainedLiveFraction, 0.0)
+        // the bounds are 0 and 1 inclusive
+        IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(longTerm = NdsKcr.DRY_SEASONED, sustainedLiveFraction = 1.0))
+        expectIllegalArgument { IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(sustainedLiveFraction = -0.1)) }
+        expectIllegalArgument { IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(sustainedLiveFraction = 1.1)) }
+    }
+
+    @Test
+    fun kcrFactorsAreThoseOfNds2024Section352() {
+        assertEquals(listOf(1.5, 2.0), NdsKcr.values().map { it.factor })
     }
 
     @Test
@@ -285,7 +319,8 @@ class IbcDeflectionLimitsTest {
             Triple(Edition.IBC_2021, Construction.EXTERIOR_WALL_PLASTER, Options(wind = WindBasis.TEN_YEAR_MRI)),
             Triple(Edition.IBC_2024, Construction.ROOF_NO_CEILING, Options(WindBasis.COMPONENT_AND_CLADDING_0_42, true, CreepBasis.DRY_WOOD_0_5D, NdsKcr.DRY_SEASONED)),
             Triple(Edition.IBC_2018, Construction.FLOOR, Options(creep = CreepBasis.OTHER_1_0D)),
-            Triple(Edition.IBC_2024, Construction.GREENHOUSE, Options(longTerm = NdsKcr.WET_OR_UNSEASONED))
+            Triple(Edition.IBC_2024, Construction.GREENHOUSE, Options(longTerm = NdsKcr.WET_OR_UNSEASONED)),
+            Triple(Edition.IBC_2024, Construction.ROOF_NONPLASTER, Options(longTerm = NdsKcr.DRY_SEASONED, sustainedLiveFraction = 0.3))
         )
         for ((e, c, o) in cases) {
             val s = IbcDeflectionLimits.recognize(IbcDeflectionLimits.criteria(e, c, o))
@@ -311,5 +346,11 @@ class IbcDeflectionLimitsTest {
         assertNull(IbcDeflectionLimits.recognize(base.map { it.copy(codeReference = null) }))
         val custom = listOf(ServiceabilityCriterion(live, "Live Load", LoadCategory.LIVE, 360.0, "L/360 live load"))
         assertNull(IbcDeflectionLimits.recognize(custom))
+        // a stored fraction outside 0..1 is not a generated set (and must not throw)
+        val lt = IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(longTerm = NdsKcr.DRY_SEASONED, sustainedLiveFraction = 0.5))
+        assertNull(IbcDeflectionLimits.recognize(lt.map { if (it.sustainedLiveFraction > 0.0) it.copy(sustainedLiveFraction = 1.5) else it }))
+        // a reference naming an unknown edition or row
+        assertNull(IbcDeflectionLimits.recognize(base.map { it.copy(codeReference = "IBC 2030 Table 1604.3, Floor members") }))
+        assertNull(IbcDeflectionLimits.recognize(base.map { it.copy(codeReference = "IBC 2024 Table 1604.3, Bridge") }))
     }
 }

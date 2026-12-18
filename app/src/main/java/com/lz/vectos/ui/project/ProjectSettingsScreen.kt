@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lz.model.regulatory.codes.BuildingCode
+import com.lz.model.regulatory.codes.IbcDeflectionLimits
 import com.lz.model.regulatory.codes.Standard
 import com.lz.model.structural.DesignMethodology
 import com.lz.model.units.UnitSystem
@@ -31,6 +32,7 @@ fun ProjectSettingsScreen(
         var units by remember { mutableStateOf(activeProject.settings.unitSystem) }
         var methodology by remember { mutableStateOf(activeProject.settings.designMethodology) }
         var selectedCodeId by remember { mutableStateOf(activeProject.settings.buildingCodeId) }
+        var ibcEdition by remember { mutableStateOf(activeProject.settings.ibcDeflectionEdition) }
         var buildingCode by remember { mutableStateOf<BuildingCode?>(null) }
 
         LaunchedEffect(buildingCodes, selectedCodeId) {
@@ -49,7 +51,7 @@ fun ProjectSettingsScreen(
                     actions = {
                         TextButton(onClick = {
                             buildingCode?.let {
-                                viewModel.updateProjectSettings(units, methodology, it)
+                                viewModel.updateProjectSettings(units, methodology, it, ibcEdition)
                                 onBack()
                             }
                         }) {
@@ -121,6 +123,19 @@ fun ProjectSettingsScreen(
                     buildingCode?.let { currentCode ->
                         ObjectSelector("Building Code", currentCode, buildingCodes) { 
                             selectedCodeId = it.id
+                        }
+                    }
+
+                    Column {
+                        Text("IBC edition for deflection limits (Table 1604.3)", style = MaterialTheme.typography.labelMedium)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            IbcDeflectionLimits.Edition.entries.forEach { edition ->
+                                FilterChip(
+                                    selected = ibcEdition == edition,
+                                    onClick = { ibcEdition = edition },
+                                    label = { Text(edition.year.toString()) }
+                                )
+                            }
                         }
                     }
 

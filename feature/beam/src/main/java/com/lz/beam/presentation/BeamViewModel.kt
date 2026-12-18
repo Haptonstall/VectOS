@@ -23,6 +23,7 @@ import com.lz.model.regulatory.LoadCategory
 import com.lz.model.regulatory.LoadCombination
 import com.lz.model.regulatory.LoadCombinationSet
 import com.lz.model.regulatory.codes.BuildingCode
+import com.lz.model.regulatory.codes.IbcDeflectionLimits
 import com.lz.model.regulatory.codes.ServiceabilityCriterion
 import com.lz.model.regulatory.codes.StandardEdition
 import com.lz.model.regulatory.nds.NdsAdjustmentFactors
@@ -643,6 +644,10 @@ class BeamViewModel @Inject constructor(
      * matching ServiceabilityEvaluationService's fallback.
      */
     var spanDeflectionOverrides by mutableStateOf<Map<UUID, List<ServiceabilityCriterion>>>(emptyMap())
+
+    /** IBC edition (Project Settings) whose Table 1604.3 limits the deflection dialog generates; the current edition when there is no project. */
+    val ibcDeflectionEdition: IbcDeflectionLimits.Edition
+        get() = activeProjectProvider.activeProject.value.settings.ibcDeflectionEdition
 
     fun updateSpanDeflectionCriteria(id: UUID, criteria: List<ServiceabilityCriterion>?) {
         spanDeflectionOverrides = if (criteria == null) {

@@ -962,6 +962,7 @@ fun GeometryTab(viewModel: BeamViewModel) {
         if (span != null) {
             DeflectionCriteriaPickerDialog(
                 currentCriteria = viewModel.spanDeflectionOverrides[spanId],
+                ibcEdition = viewModel.ibcDeflectionEdition,
                 onDismiss = { viewModel.editingDeflectionSpanId = null },
                 onConfirmed = {
                     viewModel.updateSpanDeflectionCriteria(spanId, it)

@@ -114,9 +114,60 @@ class ServiceabilityIbcCriteriaTest {
         near(0.546875 / (100.0 / 240.0), cc.first { it.criterion.name == "Wind Load" }.utilization, "utilization")
         val ten = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER, Options(wind = WindBasis.TEN_YEAR_MRI)))
         near(1.302083333, defl(ten, "Wind Load"), "10-year wind as entered")
-        // no loads of that category: zero, not the governing envelope
+        // no loads of a category: the generated check is left out, not shown as zero
         val none = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0)), IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER))
-        near(0.0, defl(none, "Wind Load"), "no wind")
+        assertEquals(listOf("Total Load"), none.map { it.criterion.name })
+    }
+
+    @Test
+    fun `a generated check is shown only for load categories that are present`() {
+        val m = member()
+        // snow only on a roof: roof live, live and wind checks are absent
+        val snowOnly = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.SNOW to 15.0)), IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NO_CEILING))
+        assertEquals(listOf("Snow Load", "Total Load"), snowOnly.map { it.criterion.name })
+        // a floor with no live load keeps only the total check
+        val floor = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0)), IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR))
+        assertEquals(listOf("Total Load"), floor.map { it.criterion.name })
+        // a custom (no code reference) check stays even with no load of its category
+        val custom = listOf(ServiceabilityCriterion(com.lz.model.regulatory.codes.ServiceabilityLimitType.LIVE_LOAD_DEFLECTION, "Live Load", LoadCategory.LIVE, 360.0, "custom"))
+        val kept = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0)), custom)
+        assertEquals(1, kept.size)
+        near(0.0, Math.abs(kept[0].actualDeflection.inInches), "no live")
+    }
+
+    @Test
+    fun `live load applied to a roof member is checked against the roof limit`() {
+        val m = member()
+        val res = evaluate(m, solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.LIVE to 20.0)), IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NONPLASTER))
+        // L = 20 -> 0.260416667 against L/240 = 0.416666667: 0.625
+        val live = res.single { it.criterion.name == "Live Load" }
+        near(0.260416667, Math.abs(live.actualDeflection.inInches), "L on a roof")
+        near(100.0 / 240.0, live.allowableDeflection.inInches, "L/240")
+        near(0.625, live.utilization, "utilization")
+        assertTrue(res.none { it.criterion.name == "Roof Live Load" })
+    }
+
+    @Test
+    fun `NDS 3_5_2 with a sustained live load fraction`() {
+        val m = member()
+        // D = 0.130208333, L = 0.260416667 (hand: 10 and 20 lb/in x 0.0130208333)
+        // Kcr 1.5, s = 0.3: 1.5 (D + 0.3 L) + 0.7 L = 1.5 x 0.208333333 + 0.182291667 = 0.494791667
+        val r = solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.LIVE to 20.0))
+        val o = Options(longTerm = NdsKcr.DRY_SEASONED, sustainedLiveFraction = 0.3)
+        val res = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, o))
+        val lt = res.single { it.criterion.name == "Long-Term Deflection (NDS 3.5.2)" }
+        near(0.494791667, Math.abs(lt.actualDeflection.inInches), "1.5 (D + 0.3 L) + 0.7 L")
+        assertTrue(lt.basis!!, lt.basis!!.contains("0.3") && lt.basis!!.contains("sustained"))
+        // s = 1: every bit of the load is long-term, 2.0 (D + L) = 0.78125
+        val all = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, Options(longTerm = NdsKcr.WET_OR_UNSEASONED, sustainedLiveFraction = 1.0)))
+        near(0.78125, defl(all, "Long-Term Deflection (NDS 3.5.2)"), "2.0 (D + L)")
+        // roof live: D = 0.130208333, Lr = 30 -> 0.390625; Kcr 1.5, s = 0.5: 1.5 (D + 0.5 Lr) + 0.5 Lr = 0.48828125 + 0.1953125 = 0.68359375
+        val rr = solve(m, mapOf(LoadCategory.DEAD to 10.0, LoadCategory.ROOF_LIVE to 30.0))
+        val roof = evaluate(m, rr, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.ROOF_NO_CEILING, Options(longTerm = NdsKcr.DRY_SEASONED, sustainedLiveFraction = 0.5)))
+        near(0.68359375, defl(roof, "Long-Term Deflection (NDS 3.5.2)"), "roof live sustained")
+        // the IBC footnote d creep check ignores the fraction field (it is 0 there)
+        val ibc = evaluate(m, r, IbcDeflectionLimits.criteria(Edition.IBC_2024, Construction.FLOOR, o.copy(longTerm = null, creep = CreepBasis.DRY_WOOD_0_5D)))
+        near(0.325520833, defl(ibc, "Total Load (creep component)"), "0.5D + L")
     }
 
     @Test

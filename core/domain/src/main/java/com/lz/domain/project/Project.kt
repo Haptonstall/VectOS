@@ -1,6 +1,7 @@
 package com.lz.domain.project
 
 import com.lz.model.regulatory.asce7.RiskCategory
+import com.lz.model.regulatory.codes.IbcDeflectionLimits
 import com.lz.model.structural.DesignMethodology
 import com.lz.model.structural.ProjectDesignContext
 import com.lz.model.units.UnitSystem
@@ -20,7 +21,9 @@ data class ProjectSettings(
     val unitSystem: UnitSystem = UnitSystem.IMPERIAL,
     val riskCategory: RiskCategory = RiskCategory.II,
     val isWindDesignEnabled: Boolean = true,
-    val isSeismicDesignEnabled: Boolean = true
+    val isSeismicDesignEnabled: Boolean = true,
+    /** IBC edition whose Table 1604.3 deflection limits are offered for spans. Defaults to the current edition. */
+    val ibcDeflectionEdition: IbcDeflectionLimits.Edition = IbcDeflectionLimits.Edition.IBC_2024
 )
 
 /**

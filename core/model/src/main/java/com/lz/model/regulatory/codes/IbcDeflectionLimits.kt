@@ -79,10 +79,15 @@ object IbcDeflectionLimits {
         OTHER_1_0D("Creep 1.0D (other conditions)", 1.0)
     }
 
-    /** NDS 3.5.2 time dependent deformation factor Kcr. */
+    /**
+     * NDS 2024 3.5.2 time dependent deformation (creep) factor Kcr, as listed: 1.5 for seasoned lumber, glulam, prefabricated
+     * I-joists and SCL in dry service; 2.0 for glulam in wet service, wood structural panels in dry service, unseasoned lumber or
+     * seasoned lumber in wet service, and CLT in dry service. The NDS lists no Kcr for SCL or I-joists in wet service, nor for wood
+     * structural panels or CLT in wet service; those cases have no code value and must not be offered a factor.
+     */
     enum class NdsKcr(val label: String, val factor: Double) {
         DRY_SEASONED("Kcr 1.5: seasoned lumber, glulam, I-joists, SCL, dry service", 1.5),
-        WET_OR_UNSEASONED("Kcr 2.0: wet service, unseasoned lumber, wood structural panels, CLT", 2.0)
+        WET_OR_UNSEASONED("Kcr 2.0: unseasoned lumber, lumber or glulam in wet service, wood structural panels or CLT in dry service", 2.0)
     }
 
     data class Options(
@@ -91,7 +96,9 @@ object IbcDeflectionLimits {
         val snowAt0_7: Boolean = false,
         val creep: CreepBasis = CreepBasis.IMMEDIATE_SERVICE_COMBINATIONS,
         /** Adds an NDS 3.5.2 long-term check, Kcr x (dead load deflection) + (live load deflection), against the row's D + L limit (the NDS gives no limit). */
-        val longTerm: NdsKcr? = null
+        val longTerm: NdsKcr? = null,
+        /** Fraction s (0 to 1) of the live load treated as sustained on the [longTerm] line: Kcr (D + s L) + (1 - s) L. The NDS gives no value. */
+        val sustainedLiveFraction: Double = 0.0
     )
 
     private val rows = mapOf(
@@ -137,6 +144,7 @@ object IbcDeflectionLimits {
     fun criteria(edition: Edition, construction: Construction, options: Options = Options()): List<ServiceabilityCriterion> {
         require(options.wind in availableWindBases(edition)) { "${options.wind.label} is not available in ${edition.label}." }
         require(!options.snowAt0_7 || snowFactorAvailable(edition)) { "The 0.7 snow factor (footnote j) is in the 2024 IBC only." }
+        require(options.sustainedLiveFraction in 0.0..1.0) { "The sustained live load fraction must be between 0 and 1." }
         val row = row(construction)
         val ref = "${edition.label} Table 1604.3, ${construction.label}"
         val out = mutableListOf<ServiceabilityCriterion>()
@@ -149,6 +157,15 @@ object IbcDeflectionLimits {
                 loadCategory = if (roof) LoadCategory.ROOF_LIVE else LoadCategory.LIVE,
                 spanDenominator = d.toDouble(),
                 description = "L/$d ${if (roof) "roof live" else "live"} load (${edition.liveColumn} column) — ${construction.shortLabel}",
+                codeReference = ref
+            )
+            // Live load may also be applied to a roof member; the same limit applies to it.
+            if (roof) out += ServiceabilityCriterion(
+                limitType = ServiceabilityLimitType.LIVE_LOAD_DEFLECTION,
+                name = "Live Load",
+                loadCategory = LoadCategory.LIVE,
+                spanDenominator = d.toDouble(),
+                description = "L/$d live load on a roof member (${edition.liveColumn} column) — ${construction.shortLabel}",
                 codeReference = ref
             )
         }
@@ -195,8 +212,12 @@ object IbcDeflectionLimits {
                     name = "Long-Term Deflection (NDS 3.5.2)",
                     loadCategory = null,
                     spanDenominator = d.toDouble(),
-                    description = "L/$d with Kcr = ${kcr.factor}: Kcr x dead load + live load (NDS 3.5.2; the NDS gives no limit, the D + L limit is used) — ${construction.shortLabel}",
+                    description = "L/$d with Kcr = ${kcr.factor}: " +
+                        (if (options.sustainedLiveFraction > 0.0) "Kcr (D + ${options.sustainedLiveFraction} L) + ${1.0 - options.sustainedLiveFraction} L"
+                        else "Kcr x dead load + live load") +
+                        " (NDS 3.5.2; the NDS gives no limit, the D + L limit is used) — ${construction.shortLabel}",
                     creepDeadFactor = kcr.factor,
+                    sustainedLiveFraction = options.sustainedLiveFraction,
                     codeReference = "NDS 3.5.2; $ref"
                 )
             }
@@ -206,12 +227,19 @@ object IbcDeflectionLimits {
 
     data class Selection(val edition: Edition, val construction: Construction, val options: Options)
 
-    /** The selection that generated [criteria], or null when they are not exactly a generated set. */
+    /**
+     * The selection that generated [criteria], or null when they are not exactly a generated set. The edition and the row are read from
+     * the code reference of the first criterion ("<edition> Table 1604.3, <row>"), so only the options are searched.
+     */
     fun recognize(criteria: List<ServiceabilityCriterion>): Selection? {
-        if (criteria.isEmpty() || criteria.first().codeReference?.contains("Table 1604.3") != true) return null
-        for (e in Edition.values()) for (c in Construction.values()) for (w in WindBasis.values()) for (s in listOf(false, true))
+        val ref = criteria.firstOrNull()?.codeReference ?: return null
+        val e = Edition.values().firstOrNull { ref.startsWith("${it.label} Table 1604.3, ") } ?: return null
+        val c = Construction.values().firstOrNull { ref == "${e.label} Table 1604.3, ${it.label}" } ?: return null
+        val sustained = criteria.firstOrNull { it.codeReference?.startsWith("NDS 3.5.2") == true }?.sustainedLiveFraction ?: 0.0
+        if (sustained !in 0.0..1.0) return null
+        for (w in WindBasis.values()) for (s in listOf(false, true))
             for (cr in CreepBasis.values()) for (lt in listOf<NdsKcr?>(null) + NdsKcr.values().toList()) {
-                val o = Options(w, s, cr, lt)
+                val o = Options(w, s, cr, lt, sustained)
                 if (o != sanitize(e, o)) continue
                 if (criteria(e, c, o) == criteria) return Selection(e, c, o)
             }

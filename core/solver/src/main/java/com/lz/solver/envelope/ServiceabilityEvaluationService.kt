@@ -61,12 +61,19 @@ object ServiceabilityEvaluationService {
             }
             val spanLengthInches = span.length.inches * if (isCantilever) 2.0 else 1.0
 
-            criteria.map { criterion ->
+            criteria.mapNotNull { criterion ->
+                // A check generated from a code table (it carries a code reference) on a single load category is left out when that
+                // category produces no deflection on this span (no such load is on the member), so a snow or wind limit does not
+                // appear on a member with no snow or wind.
+                val category = criterion.loadCategory
+                if (category != null && criterion.codeReference != null && !categoryDeflects(analysisResult, category, span.id)) {
+                    return@mapNotNull null
+                }
                 var basis: String? = null
                 val actualDeflection: Length
                 if (criterion.loadCategory == null) {
                     val creepFactor = criterion.creepDeadFactor
-                    val total = if (creepFactor != null) findMaxCreepDeflection(analysisResult, span.id, creepFactor, criterion.codeReference)
+                    val total = if (creepFactor != null) findMaxCreepDeflection(analysisResult, span.id, creepFactor, criterion.codeReference, criterion.sustainedLiveFraction)
                     else findMaxServiceDeflection(analysisResult, span.id, serviceCombinations)
                     actualDeflection = total.deflection
                     basis = total.basis
@@ -95,6 +102,10 @@ object ServiceabilityEvaluationService {
     }
 
     private data class ServiceTotal(val deflection: Length, val basis: String)
+
+    /** Whether the unfactored loads of [category] deflect the span at all (the analysis lists every category of the combinations, with zeros when there is no load). */
+    private fun categoryDeflects(result: AnalysisResult, category: LoadCategory, spanId: UUID): Boolean =
+        stationsByCategory(result, spanId)[category]?.any { abs(it.deflection.inInches) > 1e-12 } == true
 
     /**
      * "Total Load" deflection: the worst deflection over the unfactored service combinations, built by superposing the
@@ -141,7 +152,13 @@ object ServiceabilityEvaluationService {
      * deflection itself are not part of this column). With k = Kcr it is NDS 3.5.2: delta T = Kcr x delta LT + delta ST with the dead
      * load as the long-term component and live load as the short-term component.
      */
-    private fun findMaxCreepDeflection(result: AnalysisResult, spanId: UUID, k: Double, codeReference: String?): ServiceTotal {
+    private fun findMaxCreepDeflection(
+        result: AnalysisResult,
+        spanId: UUID,
+        k: Double,
+        codeReference: String?,
+        sustained: Double = 0.0
+    ): ServiceTotal {
         val nds = codeReference?.startsWith("NDS") == true
         val byCategory = stationsByCategory(result, spanId)
         if (byCategory.isEmpty()) {
@@ -158,13 +175,16 @@ object ServiceabilityEvaluationService {
         for (i in 0 until stationCount) {
             val dead = byCategory[LoadCategory.DEAD]?.getOrNull(i)?.deflection?.inInches ?: 0.0
             for (cat in listOf(LoadCategory.LIVE, LoadCategory.ROOF_LIVE)) {
-                val d = k * dead + (byCategory[cat]?.getOrNull(i)?.deflection?.inInches ?: 0.0)
-                if (abs(d) > abs(best)) { best = d; bestName = "$k D + ${cat.shortLabel}" }
+                val live = byCategory[cat]?.getOrNull(i)?.deflection?.inInches ?: 0.0
+                // Long-term component D + s L, short-term (1 - s) L; s = 0 gives k D + L.
+                val d = k * (dead + sustained * live) + (1.0 - sustained) * live
+                if (abs(d) > abs(best)) { best = d; bestName = if (sustained > 0.0) "$k (D + $sustained ${cat.shortLabel}) + ${1.0 - sustained} ${cat.shortLabel}" else "$k D + ${cat.shortLabel}" }
             }
         }
         val text = if (nds) {
             "NDS 3.5.2 total deflection: Kcr x dead load deflection + live load deflection (Kcr = $k); governing: $bestName. " +
-                "The dead load is taken as the long-term component and the live load as the short-term component."
+                if (sustained > 0.0) "The long-term component is the dead load plus $sustained of the live load (the sustained fraction entered; the NDS gives no value); the rest of the live load is the short-term component."
+                else "The dead load is taken as the long-term component and the live load as the short-term component."
         } else {
             "IBC Table 1604.3 footnote d: creep component ($k x immediate dead load deflection) plus the live load deflection " +
                 "(L or Lr); governing: $bestName. The immediate dead load deflection itself, snow and wind are not part of this column."

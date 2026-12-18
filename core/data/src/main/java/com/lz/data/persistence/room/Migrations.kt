@@ -95,5 +95,16 @@ object Migrations {
         }
     }
 
-    fun getMigrations(): Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+    /**
+     * v3 -> v4:
+     *  - projects: add ibcDeflectionEdition (TEXT NOT NULL DEFAULT 'IBC_2024'), the IBC edition whose Table 1604.3 deflection limits
+     *    are offered for spans. Additive: every existing project row keeps all of its data and gets IBC_2024, the current edition.
+     */
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE projects ADD COLUMN ibcDeflectionEdition TEXT NOT NULL DEFAULT 'IBC_2024'")
+        }
+    }
+
+    fun getMigrations(): Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 }

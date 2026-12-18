@@ -37,6 +37,14 @@ data class ServiceabilityCriterion(
      * Table 1604.3 footnote d (0.5 for dry wood in dry use, 1.0 otherwise) or the NDS 3.5.2 creep factor Kcr (1.5 or 2.0).
      */
     val creepDeadFactor: Double? = null,
+    /**
+     * Only read together with [creepDeadFactor] on an NDS 3.5.2 long-term check. The NDS defines the total deflection as
+     * Kcr x (deflection of the long-term component of the load) + (deflection of the short-term component) and its commentary says
+     * the long-term component is the dead load plus any sustained live load, without giving the sustained fraction. This is the
+     * fraction s of the live (and roof live) load treated as long-term: total = Kcr (D + s L) + (1 - s) L. 0 means all of the live
+     * load is short-term.
+     */
+    val sustainedLiveFraction: Double = 0.0,
     /** The code clause this limit comes from, when it was generated from a code table. */
     val codeReference: String? = null
 )

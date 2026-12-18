@@ -43,7 +43,9 @@ fun Project.toRoomEntity(): ProjectRoomEntity = ProjectRoomEntity(
     seismicDesignCategory = seismicData.seismicDesignCategory,
     isSeismicAuthoritativeOverride = seismicData.isAuthoritativeOverride,
 
-    steelStandardOverride = designContext.steelOverride
+    steelStandardOverride = designContext.steelOverride,
+
+    ibcDeflectionEdition = settings.ibcDeflectionEdition
 )
 
 fun ProjectRoomEntity.toDomain(): Project = Project(
@@ -62,7 +64,8 @@ fun ProjectRoomEntity.toDomain(): Project = Project(
         unitSystem = unitSystem,
         riskCategory = riskCategory,
         isWindDesignEnabled = isWindDesignEnabled,
-        isSeismicDesignEnabled = isSeismicDesignEnabled
+        isSeismicDesignEnabled = isSeismicDesignEnabled,
+        ibcDeflectionEdition = ibcDeflectionEdition
     ),
 
     coordinates = GeographicCoordinates(

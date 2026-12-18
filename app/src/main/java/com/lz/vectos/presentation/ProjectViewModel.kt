@@ -12,6 +12,7 @@ import com.lz.domain.project.ProjectSettings
 import com.lz.domain.repository.CalculationRepository
 import com.lz.domain.repository.ProjectRepository
 import com.lz.model.regulatory.codes.BuildingCode
+import com.lz.model.regulatory.codes.IbcDeflectionLimits
 import com.lz.model.structural.DesignMethodology
 import com.lz.model.units.UnitSystem
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -200,14 +201,16 @@ class ProjectViewModel @Inject constructor(
     fun updateProjectSettings(
         units: UnitSystem,
         methodology: DesignMethodology,
-        buildingCode: BuildingCode
+        buildingCode: BuildingCode,
+        ibcDeflectionEdition: IbcDeflectionLimits.Edition = activeProject.value.settings.ibcDeflectionEdition
     ) {
         val currentProject = activeProject.value
         val updatedProject = currentProject.copy(
             settings = currentProject.settings.copy(
                 unitSystem = units,
                 designMethodology = methodology,
-                buildingCodeId = buildingCode.id
+                buildingCodeId = buildingCode.id,
+                ibcDeflectionEdition = ibcDeflectionEdition
             )
         )
         updateProject(updatedProject)

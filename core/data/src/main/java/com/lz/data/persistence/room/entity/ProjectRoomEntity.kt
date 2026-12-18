@@ -1,11 +1,13 @@
 package com.lz.data.persistence.room.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.lz.model.structural.DesignMethodology
 import com.lz.model.units.UnitSystem
 import com.lz.model.regulatory.AiscEdition
 import com.lz.model.regulatory.asce7.RiskCategory
+import com.lz.model.regulatory.codes.IbcDeflectionLimits
 import java.util.UUID
 
 @Entity(tableName = "projects")
@@ -51,6 +53,10 @@ data class ProjectRoomEntity(
 
     // 5. Active Sub-Module Material Standards Configurations
     // Storing specific enum overrides directly removes fragile JSON map runtime logic
-    val steelStandardOverride: AiscEdition? = null
+    val steelStandardOverride: AiscEdition? = null,
     // val concreteStandardOverride: Aci318Edition? = null
+
+    // 6. IBC edition for the Table 1604.3 deflection criteria (added in schema version 4; existing rows get IBC_2024)
+    @ColumnInfo(defaultValue = "'IBC_2024'")
+    val ibcDeflectionEdition: IbcDeflectionLimits.Edition = IbcDeflectionLimits.Edition.IBC_2024
 )
